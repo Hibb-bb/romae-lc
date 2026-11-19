@@ -1,4 +1,4 @@
-# romae-lc
+# Code
 
 Self-supervised encoders for light curves of variable stars (ZTF).
 Every observation is one token with a real time and a real wavelength. Nothing is binned.
@@ -32,6 +32,7 @@ python -m pytest experiments/tests tests -q     # CPU, a few minutes
 
 Run every script from the repo root as a module: `python -m experiments.train ...`.
 Do not run `python experiments/train.py`. The imports only work with `python -m`.
+The files in `examples/` are the one exception: they are run by path, for example `python examples/01_toy_train_and_test.py`.
 
 The data is the ZTFxPC set at `/projects/bfrf/data/PC_matches/ZTFxPC`. `--data sim` uses a small
 simulator instead and needs no files.

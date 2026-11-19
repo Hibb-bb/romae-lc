@@ -1,5 +1,5 @@
 [project]
-name = "romae-lc"
+name = "code"
 version = "0.2.0"
 description = "RoMAE for light curves: continuous rotary transformers (axial and nD-RoPE, linear attention) with masked-autoencoding pretraining; token-level JEPA training and evaluation in experiments/."
 readme = "README.md"
