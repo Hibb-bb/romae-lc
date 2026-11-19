@@ -7,6 +7,7 @@ Old code that the current pipeline does not use. It was moved here in the clean-
   `legacy/tests/test_lewm.py` was `tests/test_lewm.py`, and so on.
 - The code is frozen. Nobody maintains it and no test runs it.
 - Nothing outside `legacy/` imports it.
+- It keeps the old names: the live folders `romae_lc/` and `project/` are now `src/` and `experiments/`, but nothing in `legacy/` was renamed.
 - It is not expected to run from here. Its imports and job scripts still use the old
   paths (`project.train_wm`, `project/jobs/gate.sh`, ...).
 

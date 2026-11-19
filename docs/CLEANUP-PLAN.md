@@ -1,5 +1,10 @@
 # Clean-up plan (branch `cleanup`, started 2026-11-18)
 
+Note, added after the plan was carried out: the folders were then renamed. `romae_lc/` is now `src/`
+and `project/` is now `experiments/`. This page keeps the old names. Hard rule 3 no longer holds as
+written: old paths in checkpoints are read through `experiments.utils.resolve_old_path` (README,
+"After merging").
+
 Goal: a codebase where it is easy to see which file holds what, and how training, validation and
 testing work. The audits behind this plan are in `docs/cleanup-audit/` (flags, common, splits,
 evalsurface, tests, recipes, critic). Read the ones your step needs.

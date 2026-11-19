@@ -4,7 +4,10 @@ Self-supervised encoders for light curves of variable stars (ZTF).
 Every observation is one token with a real time and a real wavelength. Nothing is binned.
 The encoder is trained as a token-level JEPA: it predicts the latents of hidden observations.
 
-This page tells you four things:
+This page tells you these things:
+
+- [What goes in src/ and what goes in experiments/](#what-goes-in-src-and-what-goes-in-experiments): the rule for new code.
+- [After merging](#after-merging): two commands to run once in the main checkout.
 
 1. [Where is what](#1-where-is-what): one line per file.
 2. [How train / validation / test work](#2-how-train--validation--test-work): which step uses which split.
@@ -14,7 +17,7 @@ This page tells you four things:
 More detail:
 
 - `docs/CODE-MAP.md`: the main functions of every file, and old file name -> new file name.
-- `docs/LIBRARY.md`: how to use the `romae_lc` library on its own.
+- `docs/LIBRARY.md`: how to use the `src` library on its own.
 - `docs/PLAN.md`: the research plan and the results so far.
 - `legacy/README.md`: the old code that is no longer used.
 
@@ -23,77 +26,115 @@ More detail:
 ```bash
 uv sync --all-extras          # makes .venv with torch, datasets, matplotlib, wandb, scikit-learn
 source .venv/bin/activate
-python -m pytest project/tests tests -q     # CPU, a few minutes
+python -m pytest experiments/tests tests -q     # CPU, a few minutes
 ```
 
-Run every script from the repo root as a module: `python -m project.train ...`.
-Do not run `python project/train.py`. The imports only work with `python -m`.
+Run every script from the repo root as a module: `python -m experiments.train ...`.
+Do not run `python experiments/train.py`. The imports only work with `python -m`.
 
 The data is the ZTFxPC set at `/projects/bfrf/data/PC_matches/ZTFxPC`. `--data sim` uses a small
 simulator instead and needs no files.
+
+## What goes in src/ and what goes in experiments/
+
+There are two packages. `src/` was called `romae_lc/` and `experiments/` was called `project/`.
+
+- **`src/` is the toolbox.** It holds the tokens, the time encoding, the transformer, the spectral
+  layer, the encoder, data reading, windows and the wavelength analysis.
+  It knows nothing about runs, recipes, splits or metrics.
+  It never imports `experiments/`.
+- **`experiments/` is the paper's experiment.** It holds what the model sees, the JEPA method,
+  training, recipes, evaluation, jobs and tests.
+
+How to choose for new code: if another project could use it as it is, it goes in `src/`. If it
+names a run, a recipe, a split or a score, it goes in `experiments/`.
+
+`tests/test_layering.py` fails when a file under `src/` imports `experiments` or `legacy`.
+`legacy/` is frozen and still uses the old names (`romae_lc`, `project`).
+
+## After merging
+
+Run these two commands once in the main checkout, after this branch is merged there.
+Do it when no job is running or queued from that checkout.
+
+```bash
+# 1. move the run outputs into the renamed folder (they are not in git)
+mkdir -p experiments && mv project/runs project/results project/logs experiments/
+# 2. install the package again, so that `import src` works from any folder
+uv pip install -e .        # or: pip install -e .
+```
+
+- Old checkpoints are not edited. They store `out="project/runs/<run>"` and
+  `jepa_init="project/runs/enc_j1/mae.pt"`. `experiments.utils.resolve_old_path` reads a path that
+  starts with `project/` from `experiments/` when the `project/` path does not exist. Training
+  (`--out`, `--jepa-init`), the checkpoint loaders, the test card (`--ckpt`) and the latent caches use it.
+- Other scripts take paths as they are given. Give them `experiments/...` paths.
+- `mv` fails if a folder of the same name is already in `experiments/`. Then move its content by hand.
+- The golden check reads the trained runs from `experiments/runs` of the main checkout when that
+  folder exists, else from `project/runs`.
 
 ## 1. Where is what
 
 The order follows the data: records, windows, masks, model, training, checkpoints, evaluation.
 
-### The library, `romae_lc/`
+### The library, `src/`
 
 | file | what it holds |
 |---|---|
-| `romae_lc/data.py` | `Record` (one star: times, values, errors, bands, class, period), `load_pc` (reads ZTFxPC), `simulate` (toy stars), `normalize` |
-| `romae_lc/frames.py` | cutting a record into time windows: `FrameConfig`, `FrameDataset`, `frame_grid` |
-| `romae_lc/tokenize.py` | observations -> tokens with (time, wavelength) positions: `tokenize`, `Tokens` |
-| `romae_lc/rope.py` | the rotary position encoding for real-valued positions |
-| `romae_lc/transformer.py` | the transformer blocks |
-| `romae_lc/spectral.py` | the spectral layer (a learned periodogram inside the encoder) and its loss against a period |
-| `romae_lc/model.py` | the encoder `RoMAE` and the masked autoencoder `RoMAEForPreTraining` |
-| `romae_lc/analysis.py` | helpers to choose the time scales of the rotary encoding |
+| `src/data.py` | `Record` (one star: times, values, errors, bands, class, period), `load_pc` (reads ZTFxPC), `simulate` (toy stars), `normalize` |
+| `src/frames.py` | cutting a record into time windows: `FrameConfig`, `FrameDataset`, `frame_grid` |
+| `src/tokenize.py` | observations -> tokens with (time, wavelength) positions: `tokenize`, `Tokens` |
+| `src/rope.py` | the rotary position encoding for real-valued positions |
+| `src/transformer.py` | the transformer blocks |
+| `src/spectral.py` | the spectral layer (a learned periodogram inside the encoder) and its loss against a period |
+| `src/model.py` | the encoder `RoMAE` and the masked autoencoder `RoMAEForPreTraining` |
+| `src/analysis.py` | helpers to choose the time scales of the rotary encoding |
 
-### The research code, `project/`
+### The experiment code, `experiments/`
 
 | step | file | what it holds |
 |---|---|---|
-| data | `project/data.py` | `load_data`: the records of each split, the class names, the data flags |
-| windows | `project/windows.py` | records -> windows -> tokens: `TokenSpec`, the error channel, the window loaders, `WindowDataset` |
-| masks | `project/masks.py` | which tokens are hidden: random, block, blockplus, phase band, forecast tail |
-| views | `project/views.py` | global and local views of a window (`make_views`), for the no-EMA recipe |
-| model | `project/backbone.py` | the encoder sizes (`--size`) and the rotary time ladder |
-| model | `project/jepa.py` | the model: `TokenJEPA` (EMA and no-EMA), the predictor, `forward_views`, `sigreg` |
-| training | `project/recipe.py` | reads a recipe file (TOML) and turns it into training flags |
-| training | `project/recipes/` | one recipe file per run (`enc_j1`, `enc_o2_*`, `enc_o3_*`, `enc_le1`); `base.toml` and `from_j1.toml` are shared parts |
-| training | `project/train.py` | the training script: flags, loop, validation every few steps, checkpoints |
-| training | `project/probes.py` | the small probes that run during training (linear class probe, log-period ridge, shuffle score, hand-feature baseline) |
-| training | `project/tracking.py` | wandb logging and step timers |
-| training | `project/utils.py` | small helpers: learning-rate schedule, seeds, device, JSON logs |
-| checkpoints | `project/checkpoint.py` | save and load: `mae_state`, `jepa_state`, `load_mae`, `load_encoder`, `EncoderMeta` |
-| evaluation | `project/eval/encode.py` | encodes every window once and saves the latents (`latents.pt`, `latents_test.pt`) |
-| evaluation | `project/eval/card_class.py` | test card 1: class macro F1 with the star probe |
-| evaluation | `project/eval/card_period.py` | test card 2: log-period probe, and the hit rate of the spectral peak |
-| evaluation | `project/eval/card_phase.py` | test card 3: phase R2 per token |
-| evaluation | `project/eval/card_forecast.py` | test card 4: fill in hidden points (last days, random gaps, a phase gap) |
-| evaluation | `project/eval/test_card.py` | runs the four cards for one run and writes one JSON file |
-| evaluation | `project/eval/summary.py` | one table over the JSON files of many runs |
-| evaluation | `project/eval/classify_rf.py` | the random-forest reference for the class task |
-| evaluation | `project/eval/card_demo.py` | forecast example plots (figures only, no score) |
-| evaluation | `project/eval/common_eval.py` | helpers the cards share (no command line) |
-| evaluation | `project/eval/style.py` | plot colours |
-| evaluation, extra | `project/period_probe.py` | many period read-outs from the latents next to Lomb-Scargle, on validation. Not part of the test card |
-| evaluation, extra | `project/phase_probe.py` | phase of a window's start from the window latent, on validation. Not part of the test card. The phase card uses its `reference_phase` |
-| evaluation, extra | `project/fold.py` | the phase-fold test of a period. Only `period_probe.py` uses it |
+| data | `experiments/data.py` | `load_data`: the records of each split, the class names, the data flags |
+| windows | `experiments/windows.py` | records -> windows -> tokens: `TokenSpec`, the error channel, the window loaders, `WindowDataset` |
+| masks | `experiments/masks.py` | which tokens are hidden: random, block, blockplus, phase band, forecast tail |
+| views | `experiments/views.py` | global and local views of a window (`make_views`), for the no-EMA recipe |
+| model | `experiments/backbone.py` | the encoder sizes (`--size`) and the rotary time ladder |
+| model | `experiments/jepa.py` | the model: `TokenJEPA` (EMA and no-EMA), the predictor, `forward_views`, `sigreg` |
+| training | `experiments/recipe.py` | reads a recipe file (TOML) and turns it into training flags |
+| training | `experiments/recipes/` | one recipe file per run (`enc_j1`, `enc_o2_*`, `enc_o3_*`, `enc_le1`); `base.toml` and `from_j1.toml` are shared parts |
+| training | `experiments/train.py` | the training script: flags, loop, validation every few steps, checkpoints |
+| training | `experiments/probes.py` | the small probes that run during training (linear class probe, log-period ridge, shuffle score, hand-feature baseline) |
+| training | `experiments/tracking.py` | wandb logging and step timers |
+| training | `experiments/utils.py` | small helpers: learning-rate schedule, seeds, device, JSON logs, `resolve_old_path` (old `project/` paths) |
+| checkpoints | `experiments/checkpoint.py` | save and load: `mae_state`, `jepa_state`, `load_mae`, `load_encoder`, `EncoderMeta` |
+| evaluation | `experiments/eval/encode.py` | encodes every window once and saves the latents (`latents.pt`, `latents_test.pt`) |
+| evaluation | `experiments/eval/card_class.py` | test card 1: class macro F1 with the star probe |
+| evaluation | `experiments/eval/card_period.py` | test card 2: log-period probe, and the hit rate of the spectral peak |
+| evaluation | `experiments/eval/card_phase.py` | test card 3: phase R2 per token |
+| evaluation | `experiments/eval/card_forecast.py` | test card 4: fill in hidden points (last days, random gaps, a phase gap) |
+| evaluation | `experiments/eval/test_card.py` | runs the four cards for one run and writes one JSON file |
+| evaluation | `experiments/eval/summary.py` | one table over the JSON files of many runs |
+| evaluation | `experiments/eval/classify_rf.py` | the random-forest reference for the class task |
+| evaluation | `experiments/eval/card_demo.py` | forecast example plots (figures only, no score) |
+| evaluation | `experiments/eval/common_eval.py` | helpers the cards share (no command line) |
+| evaluation | `experiments/eval/style.py` | plot colours |
+| evaluation, extra | `experiments/period_probe.py` | many period read-outs from the latents next to Lomb-Scargle, on validation. Not part of the test card |
+| evaluation, extra | `experiments/phase_probe.py` | phase of a window's start from the window latent, on validation. Not part of the test card. The phase card uses its `reference_phase` |
+| evaluation, extra | `experiments/fold.py` | the phase-fold test of a period. Only `period_probe.py` uses it |
 
 ### Jobs, tests, the rest
 
 | path | what it holds |
 |---|---|
-| `project/jobs/train.sh` | Slurm job: trains one recipe, in several linked jobs if needed, then runs the test card |
-| `project/jobs/test_card.sh` | Slurm job: the test card of one or more runs |
-| `project/jobs/demo.sh` | Slurm job: the forecast example plots |
-| `project/jobs/after_done.sh` | waits for a file, then submits a job |
-| `project/jobs/in_session.sh` | runs a command inside a running Slurm session named `debug` |
-| `project/tests/` | tests of `project/`. `golden.py` is the before/after check of the clean-up |
-| `tests/` | tests of the library |
-| `project/runs/NAME/` | one folder per run (not in git): `args.json`, `log.jsonl`, `last.pt`, `mae.pt`, `DONE`, the latent caches |
-| `project/results/` | evaluation results (not in git). The test cards are in `project/results/test_card/` |
+| `experiments/jobs/train.sh` | Slurm job: trains one recipe, in several linked jobs if needed, then runs the test card |
+| `experiments/jobs/test_card.sh` | Slurm job: the test card of one or more runs |
+| `experiments/jobs/demo.sh` | Slurm job: the forecast example plots |
+| `experiments/jobs/after_done.sh` | waits for a file, then submits a job |
+| `experiments/jobs/in_session.sh` | runs a command inside a running Slurm session named `debug` |
+| `experiments/tests/` | tests of `experiments/`. `golden.py` is the before/after check of the clean-up |
+| `tests/` | tests of the library. `test_layering.py` checks that `src/` does not import `experiments/` or `legacy/` |
+| `experiments/runs/NAME/` | one folder per run (not in git): `args.json`, `log.jsonl`, `last.pt`, `mae.pt`, `DONE`, the latent caches |
+| `experiments/results/` | evaluation results (not in git). The test cards are in `experiments/results/test_card/` |
 | `legacy/` | old code, frozen. Nothing imports it. See `legacy/README.md` |
 | `docs/` | the plan, the notes, the audits of the clean-up |
 
@@ -103,7 +144,7 @@ The order follows the data: records, windows, masks, model, training, checkpoint
 
 - ZTFxPC has three fixed splits made upstream: 43,497 train, 5,472 validation and 5,464 test stars.
   No star is in two splits.
-- `project.data.load_data` loads `train` and `validation` unless a script asks for `test` by name.
+- `experiments.data.load_data` loads `train` and `validation` unless a script asks for `test` by name.
 - Stars with fewer than 8 good points are dropped (`--min-points`). That leaves 43,191 train and
   5,414 validation stars.
 - Every star is scaled per band with the median and the scatter of its whole light curve.
@@ -125,7 +166,7 @@ Today's scripts do not follow this rule everywhere. Section 4 lists where.
 
 ### Which step uses which split
 
-Training (`project/train.py`):
+Training (`experiments/train.py`):
 
 | step | split | for what | where in the code |
 |---|---|---|---|
@@ -139,7 +180,7 @@ Training (`project/train.py`):
 | shuffle score | validation (512 of the validation-loss stars) | does the encoder use the order in time | `evaluate` -> `probes.shuffle_score` |
 | the final checkpoint | none | `mae.pt` is the last step. No step is picked on validation | `finish` |
 
-Evaluation (`project/eval/`), as `test_card.py` runs it:
+Evaluation (`experiments/eval/`), as `test_card.py` runs it:
 
 | step | fit on | picked on | scored on | notes |
 |---|---|---|---|---|
@@ -156,8 +197,8 @@ Outside the test card:
 | step | fit on | scored on | notes |
 |---|---|---|---|
 | `card_forecast.py` run by hand with its defaults | 70 % of 600 validation stars | the other 30 % | stride 0.25. This is the protocol of the forecast numbers in `docs/PLAN.md` |
-| `project/period_probe.py` | train | validation | 13 read-outs; the best one is picked on validation and reported on validation. It never scores test |
-| `project/phase_probe.py` | train windows | validation windows | |
+| `experiments/period_probe.py` | train | validation | 13 read-outs; the best one is picked on validation and reported on validation. It never scores test |
+| `experiments/phase_probe.py` | train windows | validation windows | |
 | `card_demo.py` | - | - | validation stars; figures only |
 
 ### Where the catalogue period is used
@@ -173,10 +214,10 @@ Outside the test card:
 
 ### Recipes
 
-A recipe is a TOML file in `project/recipes/`. Its keys are the flags of `project/train.py`
+A recipe is a TOML file in `experiments/recipes/`. Its keys are the flags of `experiments/train.py`
 (`--mask-ratio` is `mask_ratio`).
 
-- The defaults live in the parser of `project/train.py`. A recipe sets some of them.
+- The defaults live in the parser of `experiments/train.py`. A recipe sets some of them.
 - `extends = "other.toml"` takes another recipe first. `enc_o3_fcph.toml` extends `enc_o3_ph.toml`,
   which extends `from_j1.toml`, and so on down to `base.toml`.
 - A flag on the command line beats the recipe.
@@ -185,40 +226,40 @@ A recipe is a TOML file in `project/recipes/`. Its keys are the flags of `projec
   `--pin-memory`, `--eval-every`, `--ckpt-every`, `--time-budget`, `--wandb`, `--device`.
 - The checkpoint stores all flags (`args`) and the text of the recipe files (`recipe`).
 
-`python -m project.train --help` lists every flag.
+`python -m experiments.train --help` lists every flag.
 
 ### Train on the cluster
 
 Submit from the repo root. The script trains, and then runs the test card.
 
 ```bash
-sbatch --job-name=enc_o3_ph project/jobs/train.sh enc_o3_ph
+sbatch --job-name=enc_o3_ph experiments/jobs/train.sh enc_o3_ph
 # a long run as two linked jobs:
-sbatch --job-name=enc_le1 --time=24:00:00 --export=ALL,MAX_LINKS=2,BUDGET=84000 project/jobs/train.sh enc_le1
+sbatch --job-name=enc_le1 --time=24:00:00 --export=ALL,MAX_LINKS=2,BUDGET=84000 experiments/jobs/train.sh enc_le1
 ```
 
 - The first argument is a recipe name or the path of a `.toml` file. More arguments go to
-  `project.train` and beat the recipe.
-- The run folder is `project/runs/<recipe name>`. Set `OUT` for another folder.
+  `experiments.train` and beat the recipe.
+- The run folder is `experiments/runs/<recipe name>`. Set `OUT` for another folder.
 - `BUDGET` is the training time of one job in seconds. `MAX_LINKS` is how many jobs the run may take.
   A later job resumes from `last.pt`.
 - `EVAL=0` trains only.
 - The script uses `.venv` in the repo root. Set `VENV` for another one.
-- The `enc_o2_*` and `enc_o3_*` recipes start from `project/runs/enc_j1/mae.pt`. That file has to exist.
+- The `enc_o2_*` and `enc_o3_*` recipes start from `experiments/runs/enc_j1/mae.pt`. That file has to exist.
 - `enc_j1` itself was trained by older code. Its recipe gives the same flags, not the same code.
   Keep its `mae.pt`. Training it again will not give the same weights.
 
 ### Train by hand
 
 ```bash
-python -m project.train --recipe project/recipes/enc_o3_ph.toml --out project/runs/NAME --wandb
+python -m experiments.train --recipe experiments/recipes/enc_o3_ph.toml --out experiments/runs/NAME --wandb
 ```
 
 A small run on simulated stars, on the CPU (about 2 minutes with 4 threads). It uses the `enc_le1` recipe and makes
 everything small on the command line:
 
 ```bash
-python -m project.train --recipe project/recipes/enc_le1.toml --data sim --n-sim 300 \
+python -m experiments.train --recipe experiments/recipes/enc_le1.toml --data sim --n-sim 300 \
     --width 24 --depth 2 --heads 2 --dec-width 48 --dec-heads 2 --dec-depth 1 \
     --window 100 --min-tokens 4 --max-tokens 64 --batch-size 8 --steps 20 --eval-every 10 \
     --probe-train 64 --probe-val 32 --shuffle-objects 16 --ladder-curves 8 \
@@ -239,43 +280,44 @@ What a run folder holds:
 ### The test card
 
 ```bash
-sbatch project/jobs/test_card.sh enc_o3_ph enc_o3_fcph       # on the cluster
-python -m project.eval.test_card --run enc_o3_ph             # by hand
-python -m project.eval.summary                               # one table over all runs
+sbatch experiments/jobs/test_card.sh enc_o3_ph enc_o3_fcph       # on the cluster
+python -m experiments.eval.test_card --run enc_o3_ph             # by hand
+python -m experiments.eval.summary                               # one table over all runs
 ```
 
-- `--run NAME` reads `project/runs/NAME/mae.pt`. `--ckpt PATH` takes any checkpoint.
+- `--run NAME` reads `experiments/runs/NAME/mae.pt`. `--ckpt PATH` takes any checkpoint.
 - It first makes `latents.pt` and `latents_test.pt` next to the checkpoint, if they are missing.
 - It then runs the class, period, phase and forecast cards and writes
-  `project/results/test_card/NAME.json`. The file is written after every card.
+  `experiments/results/test_card/NAME.json`. The file is written after every card.
 - A card that is already in the file is skipped. So a job that ran out of time can be submitted again.
   `--force` runs everything again. `--cards class period` runs only some cards.
 - `--rf` (or `RF=1` for the job) adds the random-forest reference.
-- `PERIOD_PROBE=1` for the job also runs `project.period_probe` (validation read-outs).
-- `project.eval.summary` prints the table. The line under the table says which split each column is
+- `PERIOD_PROBE=1` for the job also runs `experiments.period_probe` (validation read-outs).
+- `experiments.eval.summary` prints the table. The line under the table says which split each column is
   scored on.
 
 The test card of the small run from above (5 to 10 minutes on the CPU):
 
 ```bash
-python -m project.eval.test_card --ckpt /tmp/toy_le1/mae.pt --data sim --results /tmp/toy_le1/results \
+python -m experiments.eval.test_card --ckpt /tmp/toy_le1/mae.pt --data sim --results /tmp/toy_le1/results \
     --epochs 2 --workers 0 --min-context 4
-python -m project.eval.summary --dir /tmp/toy_le1/results/test_card
+python -m experiments.eval.summary --dir /tmp/toy_le1/results/test_card
 ```
 
-Each card also runs alone, for example `python -m project.eval.card_forecast --help`.
-The forecast example plots: `sbatch project/jobs/demo.sh enc_o3_fcph_pband`.
+Each card also runs alone, for example `python -m experiments.eval.card_forecast --help`.
+The forecast example plots: `sbatch experiments/jobs/demo.sh enc_o3_fcph_pband`.
 
 ### Tests and the golden check
 
 ```bash
-python -m pytest project/tests tests -q
-CUDA_VISIBLE_DEVICES= python -m project.tests.golden check --strict
+python -m pytest experiments/tests tests -q
+CUDA_VISIBLE_DEVICES= python -m experiments.tests.golden check --strict
 ```
 
 The golden check compares today's code with files recorded before the clean-up (in `.golden/`, not
 in git): the flags of the 10 runs, the outputs of the 9 trained checkpoints on a fixed batch, and
-5 short training runs. It reads the checkpoints from `/projects/bfrf/hibb/romae-lc/project/runs`.
+5 short training runs. It reads the checkpoints from the main checkout (`/projects/bfrf/hibb/romae-lc`):
+from `experiments/runs` when that folder exists, else from `project/runs`.
 
 ## 4. Open items
 
@@ -317,20 +359,21 @@ These known problems are still there.
 ### Other
 
 - **No test card files exist yet for the trained runs.** Their results are in the old folders of the
-  main checkout (`project/results/attn_probe_<run>`, `project/results/jepa_forecast`, and others),
-  written by the old scripts. Run `project/jobs/test_card.sh` on a run to get its
+  main checkout (`experiments/results/attn_probe_<run>`, `experiments/results/jepa_forecast`, and others,
+  once the folders are moved as in "After merging"), written by the old scripts. Run `experiments/jobs/test_card.sh` on a run to get its
   `test_card/NAME.json`.
 - **`enc_le1` is not trained yet.** The golden check covers its flags but not its checkpoint.
 - **`enc_j1` cannot be rebuilt as it was** (see section 3).
-- **`project/period_probe.py` (1,177 lines) and `project/fold.py` were not reworked.** They were only
+- **`experiments/period_probe.py` (1,177 lines) and `experiments/fold.py` were not reworked.** They were only
   trimmed.
 - **Do not merge this branch into `main` while a training chain is queued there.** A queued job runs
   the code of the checkout it was submitted from, and its old job script is gone on this branch.
 - **The Python environment belongs to the main checkout.** Its editable install points there. From
   another checkout, `python -m ...` from that checkout's root imports the right code. A script run
-  by its path does not.
+  by its path does not. Until the package is installed again ("After merging"), the environment still
+  exposes the old name `romae_lc` and not `src`.
 - **`pytest` without a path runs only `tests/`** (`pyproject.toml`). Give both folders, as above.
-- **Older notes in `docs/` use old file names** (`EXPERIMENTS.md`, `ROPE.md`, `SPECTRAL-LAYER.md`, the
+- **Older notes in `docs/` use old file and folder names** (`romae_lc/`, `project/`; `EXPERIMENTS.md`, `ROPE.md`, `SPECTRAL-LAYER.md`, the
   session notes, the design doc). `docs/CODE-MAP.md` has the table old name -> new name.
 - **A checkpoint trained with a removed option cannot be loaded or resumed here.** The scripts say so
   and name the git tag `pre-cleanup`, which holds the full old tree.

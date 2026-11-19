@@ -23,9 +23,9 @@ and forecasting. New ideas that are not in this plan wait until the current phas
 
 ### Test card (every run)
 
-1. Classification: macro F1, 13 classes, attention probe (`project/eval/card_class.py`).
+1. Classification: macro F1, 13 classes, attention probe (`experiments/eval/card_class.py`).
 2. Period: log-period R2 and the spectral-peak hit rate.
-3. Per-token phase R2 (`project/eval/card_phase.py`).
+3. Per-token phase R2 (`experiments/eval/card_phase.py`).
 4. Forecasting: share within 2 sigma, 0.5 to 10 days past the window
    (`legacy/project/eval/state_decode_probe.py`, figure `legacy/project/eval/decode_figs.py`).
 5. Later: cross-survey retrieval and transfer; physical parameters.
@@ -116,7 +116,7 @@ more harmonics, or a small transformer over state, dt and f) before adding losse
 - Added 11-04, job 3529039 (`legacy/project/jobs/phase1b.sh`, second 4-GPU node): enc_p1_nce0 (J3, no contrast),
   enc_p1_mask75 (J3, 70-80 % hidden), enc_p1_fc (masked JEPA in forecast mode, `--forecast-tail 5 30`: the last
   5-30 days of each window hidden, no add-on), enc_p1_fc75 (both). Forecast test of the masked predictor:
-  `project/eval/card_forecast.py`. On J3 (30 stars, CPU check) its predictor cannot forecast past the
+  `experiments/eval/card_forecast.py`. On J3 (30 stars, CPU check) its predictor cannot forecast past the
   window: within 2 sigma, recon head 0.10, decoded predicted latent 0.20, window mean 0.12, Fourier 0.54,
   target latent 0.72 (ceiling); latent error / variance 0.99. Expected: J3's predictor only ever interpolated.
 

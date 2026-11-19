@@ -14,5 +14,5 @@ logs/
 results/
 *.npz
 .venv-x86/
-project/jobs/queue.txt
+experiments/jobs/queue.txt
 .golden/

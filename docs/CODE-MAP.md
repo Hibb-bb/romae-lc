@@ -4,32 +4,32 @@ The main names in every file, for the tree after the clean-up (2026-11-18, branc
 The root `README.md` has the short version: one line per file. This page adds the function and
 class names, and a table from the old file names to the new ones.
 
-Run scripts from the repo root as modules: `python -m project.train`, not `python project/train.py`.
+Run scripts from the repo root as modules: `python -m experiments.train`, not `python experiments/train.py`.
 
 ## The pipeline in one picture
 
 ```
-records            project/data.py        load_data -> Data (train / validation / test records)
+records            experiments/data.py        load_data -> Data (train / validation / test records)
    |
-windows, tokens    project/windows.py     frame_config, frame_loader, TokenSpec, WindowDataset
+windows, tokens    experiments/windows.py     frame_config, frame_loader, TokenSpec, WindowDataset
    |
-hidden tokens      project/masks.py       make_mask, phase_band_mask, forecast_tail_mask
-(or views)         project/views.py       make_views
+hidden tokens      experiments/masks.py       make_mask, phase_band_mask, forecast_tail_mask
+(or views)         experiments/views.py       make_views
    |
-model              project/backbone.py    sizes, rotary time ladder
-                   project/jepa.py        TokenJEPA, forward_views, sigreg
+model              experiments/backbone.py    sizes, rotary time ladder
+                   experiments/jepa.py        TokenJEPA, forward_views, sigreg
    |
-training           project/train.py       flags (from project/recipes/*.toml), loop, validation
+training           experiments/train.py       flags (from experiments/recipes/*.toml), loop, validation
    |
-checkpoint         project/checkpoint.py  mae.pt / last.pt: save, load_mae, load_encoder
+checkpoint         experiments/checkpoint.py  mae.pt / last.pt: save, load_mae, load_encoder
    |
-evaluation         project/eval/          encode -> card_class, card_period, card_phase,
-                                          card_forecast -> test_card -> summary
+evaluation         experiments/eval/          encode -> card_class, card_period, card_phase,
+                                              card_forecast -> test_card -> summary
 ```
 
-## `romae_lc/`: the library
+## `src/`: the library
 
-It does not import `project/`. `docs/LIBRARY.md` shows how to use it.
+It does not import `experiments/` (`tests/test_layering.py` checks this). `docs/LIBRARY.md` shows how to use it.
 
 | file | lines | main names |
 |---|---|---|
@@ -42,7 +42,7 @@ It does not import `project/`. `docs/LIBRARY.md` shows how to use it.
 | `model.py` | 828 | `RoMAEBase`, `RoMAE`, `RoMAEForPreTraining`, `RoMAEForClassification`, `MaskedDecoder`, `gen_mask`, `phase_rope_layout` |
 | `analysis.py` | 654 | `suggest_time_encoding`, `rotary_ladder`, `timescales_for`, `periodogram`, `time_shuffle_score` |
 
-## `project/`: data to checkpoint
+## `experiments/`: data to checkpoint
 
 | file | lines | main names |
 |---|---|---|
@@ -56,10 +56,10 @@ It does not import `project/`. `docs/LIBRARY.md` shows how to use it.
 | `train.py` | 781 | in file order: `RUN_CONTROL`, `check_resumable`, `add_train_args`, `build_parser`, `read_flags` / `build_tokens`, `build_loaders` / `build_model` / `Run`, `window_loss`, `views_loss`, `train_step`, `train_loop` / `validation_losses`, `evaluate`, `baseline` / `save`, `restore`, `finish` / `main` |
 | `probes.py` | 267 | `probe`, `probe_metrics`, `linear_probe`, `ridge_r2`, `shuffle_score`, `baseline_probe`, `hand_features`, `embed_records` |
 | `tracking.py` | 163 | `Tracker`, `add_wandb_args`, `StepTimer`, `gpu_stats` |
-| `utils.py` | 68 | `cosine_schedule`, `seed_all`, `add_device_arg`, `get_device`, `JsonlLog`, `dump_json` |
+| `utils.py` | 86 | `cosine_schedule`, `seed_all`, `add_device_arg`, `get_device`, `JsonlLog`, `dump_json`, `resolve_old_path` |
 | `checkpoint.py` | 229 | `mae_state`, `jepa_state`, `save_atomic`, `load_mae`, `load_encoder`, `EncoderMeta`, `FrameEncoder`, `PooledEncoder`, `LatentEncoder` |
 
-### Recipes, `project/recipes/`
+### Recipes, `experiments/recipes/`
 
 | file | what |
 |---|---|
@@ -77,9 +77,9 @@ One dict. `kind` (`"jepa"` or absent for a plain masked autoencoder), `state_dic
 (every flag), `recipe` (the recipe text), `step`, `metrics`, `epoch`, `elapsed`, `wandb_id`, `aux`
 (always empty now). `last.pt` also holds `opt` and `sched`.
 
-`project.checkpoint.load_encoder(path)` gives the frozen encoder and its `EncoderMeta`.
+`experiments.checkpoint.load_encoder(path)` gives the frozen encoder and its `EncoderMeta`.
 
-## `project/eval/`: evaluation
+## `experiments/eval/`: evaluation
 
 | file | lines | main names | command line |
 |---|---|---|---|
@@ -95,7 +95,7 @@ One dict. `kind` (`"jepa"` or absent for a plain masked autoencoder), `state_dic
 | `summary.py` | 133 | `headline`, `rows`, `table`, `COLUMNS`, `LEGEND` | yes |
 | `style.py` | 29 | `tidy`, `save`, the colours | no |
 
-Extra read-outs in `project/`, not part of the test card:
+Extra read-outs in `experiments/`, not part of the test card:
 
 | file | lines | main names |
 |---|---|---|
@@ -106,13 +106,13 @@ Extra read-outs in `project/`, not part of the test card:
 Who uses them: `common_eval.star_tables` uses `period_probe.object_table`. `card_phase.py` uses
 `phase_probe.reference_phase`. `tests/test_spectral.py` uses `period_probe.gls_power`.
 
-## `project/jobs/`
+## `experiments/jobs/`
 
 | file | what |
 |---|---|
 | `train.sh RECIPE [flags]` | trains a recipe, as linked jobs if `MAX_LINKS` > 1, then calls `test_card.sh` |
-| `test_card.sh RUN ...` | `project.eval.test_card` for each run. `RF=1`, `PERIOD_PROBE=1`, `CARD_ARGS` |
-| `demo.sh RUN ...` | `project.eval.card_demo` for each run. `HIDE`, `DEMO_ARGS` |
+| `test_card.sh RUN ...` | `experiments.eval.test_card` for each run. `RF=1`, `PERIOD_PROBE=1`, `CARD_ARGS` |
+| `demo.sh RUN ...` | `experiments.eval.card_demo` for each run. `HIDE`, `DEMO_ARGS` |
 | `after_done.sh FILE sbatch ...` | waits for a file, then submits |
 | `in_session.sh CMD ...` | runs a command inside the running Slurm job named `debug`, or here if there is none |
 
@@ -120,19 +120,21 @@ Who uses them: `common_eval.star_tables` uses `period_probe.object_table`. `card
 
 | file | what it tests |
 |---|---|
-| `project/tests/golden.py` | the before/after check of the clean-up. Not a pytest file: `python -m project.tests.golden check` |
-| `project/tests/_args.py` | the small training flags the tests share (`MAE_ARGS`) |
-| `project/tests/test_common.py` | the error channel, window grids, the ladder, the probes |
-| `project/tests/test_masks.py` | the masks |
-| `project/tests/test_jepa.py` | `TokenJEPA`, the views, short training runs |
-| `project/tests/test_cycles.py` | the phase rope and the frequency estimate of the spectral layer |
-| `project/tests/test_recipe.py` | the recipe loader and every recipe file |
-| `project/tests/test_encoder_loading.py` | `load_encoder` |
-| `project/tests/test_cache_latents.py` | `project.eval.encode` |
-| `project/tests/test_eval.py` | the shared evaluation helpers, the forecast modes, the summary table |
-| `project/tests/test_classify_rf.py` | the random-forest script |
-| `project/tests/test_period_probe.py`, `test_phase_probe.py` | the two extra probes |
+| `experiments/tests/golden.py` | the before/after check of the clean-up. Not a pytest file: `python -m experiments.tests.golden check` |
+| `experiments/tests/_args.py` | the small training flags the tests share (`MAE_ARGS`) |
+| `experiments/tests/test_common.py` | the error channel, window grids, the ladder, the probes |
+| `experiments/tests/test_masks.py` | the masks |
+| `experiments/tests/test_jepa.py` | `TokenJEPA`, the views, short training runs |
+| `experiments/tests/test_cycles.py` | the phase rope and the frequency estimate of the spectral layer |
+| `experiments/tests/test_recipe.py` | the recipe loader and every recipe file |
+| `experiments/tests/test_encoder_loading.py` | `load_encoder` |
+| `experiments/tests/test_cache_latents.py` | `experiments.eval.encode` |
+| `experiments/tests/test_eval.py` | the shared evaluation helpers, the forecast modes, the summary table |
+| `experiments/tests/test_classify_rf.py` | the random-forest script |
+| `experiments/tests/test_period_probe.py`, `test_phase_probe.py` | the two extra probes |
+| `experiments/tests/test_paths.py` | `resolve_old_path`: old `project/` paths still work |
 | `tests/test_*.py` | the library: data, frames, tokens, rope, transformer, spectral layer, model, analysis |
+| `tests/test_layering.py` | nothing under `src/` imports `experiments` or `legacy` |
 
 ## Old name -> new name
 
@@ -140,24 +142,26 @@ The tag `pre-cleanup` holds the old tree. There are no shims: the old import pat
 
 | old | new |
 |---|---|
-| `project/pretrain_mae.py` | `project/train.py`. `forecast_tail_mask` went to `project/masks.py` |
-| `project/common.py` | split into `project/data.py`, `windows.py`, `backbone.py`, `checkpoint.py`, `probes.py`, `utils.py`. `WMMeta` is now `EncoderMeta` |
-| `project/mae_data.py` | `project/masks.py` |
-| `project/jepa.py`: `make_views`, `_pack`, `_take` | `project/views.py` (`make_views`, `pack`, `take`) |
-| `project/jepa.py`: `jepa_state` | `project/checkpoint.py` |
-| `project/dyn.py`: `sigreg` | `project/jepa.py`. The rest of `dyn.py` is in `legacy/` |
-| `project/diagnostics.py`: `shuffle_score` | `project/probes.py`. The rest is in `legacy/` |
-| `project/inject.py`: `fold_template`, `band_templates` | `project/phase_probe.py`. The rest is in `legacy/` |
-| `project/cache_latents.py` | `project/eval/encode.py`. `object_windows`, `WindowDataset`, `make_collate` went to `project/windows.py` |
-| `project/eval/attn_probe.py` | `project/eval/card_class.py` (class) and `card_period.py` (log period) |
-| `project/eval/spectral_peak_probe.py` | `project/eval/card_period.py` |
-| `project/eval/token_phase_probe.py` | `project/eval/card_phase.py` |
-| `project/eval/jepa_forecast_probe.py` | `project/eval/card_forecast.py` |
-| `project/eval/jepa_forecast_demo.py` | `project/eval/card_demo.py` |
-| `project/eval/dataset_figs_style.py` | `project/eval/style.py` |
-| `project/jobs/pretrain_mae.sh`, `lejepa.sh`, `option2.sh`, `option2_one.sh`, `option3_one.sh` | `project/jobs/train.sh` with a recipe from `project/recipes/` |
-| `project/jobs/eval_encoder.sh`, `test_forecast.sh` | `project/jobs/test_card.sh` |
-| `project/jobs/rope_demo.sh`, `rope_demo_int.sh` | `project/jobs/demo.sh` |
+| the folder `romae_lc/` | `src/` (renamed after the clean-up; `import src`) |
+| the folder `project/` | `experiments/` (renamed after the clean-up; `python -m experiments.train`) |
+| `project/pretrain_mae.py` | `experiments/train.py`. `forecast_tail_mask` went to `experiments/masks.py` |
+| `project/common.py` | split into `experiments/data.py`, `windows.py`, `backbone.py`, `checkpoint.py`, `probes.py`, `utils.py`. `WMMeta` is now `EncoderMeta` |
+| `project/mae_data.py` | `experiments/masks.py` |
+| `project/jepa.py`: `make_views`, `_pack`, `_take` | `experiments/views.py` (`make_views`, `pack`, `take`) |
+| `project/jepa.py`: `jepa_state` | `experiments/checkpoint.py` |
+| `project/dyn.py`: `sigreg` | `experiments/jepa.py`. The rest of `dyn.py` is in `legacy/` |
+| `project/diagnostics.py`: `shuffle_score` | `experiments/probes.py`. The rest is in `legacy/` |
+| `project/inject.py`: `fold_template`, `band_templates` | `experiments/phase_probe.py`. The rest is in `legacy/` |
+| `project/cache_latents.py` | `experiments/eval/encode.py`. `object_windows`, `WindowDataset`, `make_collate` went to `experiments/windows.py` |
+| `project/eval/attn_probe.py` | `experiments/eval/card_class.py` (class) and `card_period.py` (log period) |
+| `project/eval/spectral_peak_probe.py` | `experiments/eval/card_period.py` |
+| `project/eval/token_phase_probe.py` | `experiments/eval/card_phase.py` |
+| `project/eval/jepa_forecast_probe.py` | `experiments/eval/card_forecast.py` |
+| `project/eval/jepa_forecast_demo.py` | `experiments/eval/card_demo.py` |
+| `project/eval/dataset_figs_style.py` | `experiments/eval/style.py` |
+| `project/jobs/pretrain_mae.sh`, `lejepa.sh`, `option2.sh`, `option2_one.sh`, `option3_one.sh` | `experiments/jobs/train.sh` with a recipe from `experiments/recipes/` |
+| `project/jobs/eval_encoder.sh`, `test_forecast.sh` | `experiments/jobs/test_card.sh` |
+| `project/jobs/rope_demo.sh`, `rope_demo_int.sh` | `experiments/jobs/demo.sh` |
 | `romae_lc/lewm.py`, `romae_lc/lejepa.py`, `examples/`, `lomb_scargle.py` | `legacy/`, same path |
 | every other old file of `project/` | `legacy/project/`, same path (see `legacy/README.md`) |
 

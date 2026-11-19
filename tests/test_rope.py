@@ -7,7 +7,7 @@ import math
 import pytest
 import torch
 
-from romae_lc.rope import (
+from src.rope import (
     AxialRope,
     BlockRope,
     SimplexRope,
@@ -268,7 +268,7 @@ def test_explicit_ladder_rotation_is_relative():
 
 
 def test_per_head_ladders():
-    from romae_lc.rope import ladder_rows
+    from src.rope import ladder_rows
 
     rows = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]]
     rope = AxialRope(8, timescales=rows, nhead=3)
@@ -320,7 +320,7 @@ def test_per_head_rotation_is_relative_and_the_layout_serialises():
 
 
 def test_collapse_layout():
-    from romae_lc.rope import collapse_layout
+    from src.rope import collapse_layout
 
     flat = layout(16, 2, time_timescales=[1.0, 3.0, 10.0])
     assert collapse_layout(flat) == flat

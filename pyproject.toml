@@ -1,7 +1,7 @@
 [project]
 name = "romae-lc"
 version = "0.2.0"
-description = "RoMAE for light curves: continuous rotary transformers (axial and nD-RoPE, linear attention) with masked-autoencoding pretraining; token-level JEPA training and evaluation in project/."
+description = "RoMAE for light curves: continuous rotary transformers (axial and nD-RoPE, linear attention) with masked-autoencoding pretraining; token-level JEPA training and evaluation in experiments/."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -25,7 +25,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["romae_lc"]
+packages = ["src"]
 
 [tool.black]
 line-length = 88

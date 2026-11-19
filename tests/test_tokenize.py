@@ -7,7 +7,7 @@ import math
 import pytest
 import torch
 
-from romae_lc.tokenize import Tokens, tokenize, wavelengths_for
+from src.tokenize import Tokens, tokenize, wavelengths_for
 
 WL = {0: 480.0, 1: 620.0}
 TIMES = [torch.tensor([3.0, 1.0, 2.0]), torch.tensor([5.0])]

@@ -9,7 +9,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from romae_lc.analysis import (
+from src.analysis import (
     lomb_scargle,
     nd_rope_theta_bound,
     periodogram,
@@ -25,9 +25,9 @@ from romae_lc.analysis import (
     timescales_for,
     wave_vectors,
 )
-from romae_lc.model import RoMAE
-from romae_lc.rope import AxialRope, SimplexRope
-from romae_lc.tokenize import Tokens, tokenize
+from src.model import RoMAE
+from src.rope import AxialRope, SimplexRope
+from src.tokenize import Tokens, tokenize
 
 ENCODER = dict(d_model=32, nhead=2, depth=2)
 WL = {0: 480.0, 1: 620.0}

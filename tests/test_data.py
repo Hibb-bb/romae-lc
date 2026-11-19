@@ -11,7 +11,7 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from romae_lc.data import (
+from src.data import (
     CLASSES,
     PHOEBE_BANDS,
     PHOEBE_MORPHOLOGIES,
@@ -29,7 +29,7 @@ from romae_lc.data import (
     simulate,
     time_series,
 )
-from romae_lc.tokenize import Tokens
+from src.tokenize import Tokens
 
 SURVEYS = (SurveyConfig("g", 480.7, 40, 0.02), SurveyConfig("r", 622.1, 25, 0.03))
 CFG = SimConfig(baseline_days=100.0)
@@ -319,8 +319,8 @@ def pc_dataset_dir(tmp_path):
 
 
 def test_load_pc_reads_arrow_columns(tmp_path):
-    from romae_lc.data import PC_BANDS, PC_SUPERCLASSES, load_pc
-    from romae_lc.tokenize import wavelengths_for
+    from src.data import PC_BANDS, PC_SUPERCLASSES, load_pc
+    from src.tokenize import wavelengths_for
 
     path, dd = pc_dataset_dir(tmp_path)
     records = load_pc(path, "train")

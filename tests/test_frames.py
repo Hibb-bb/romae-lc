@@ -9,15 +9,15 @@ import pytest
 import torch
 from torch.utils.data import DataLoader
 
-from romae_lc.data import Record, SimConfig, SurveyConfig, normalize, simulate
-from romae_lc.frames import (
+from src.data import Record, SimConfig, SurveyConfig, normalize, simulate
+from src.frames import (
     FrameConfig,
     FrameDataset,
     collate_frames,
     frame_grid,
     sample_frames,
 )
-from romae_lc.tokenize import Tokens
+from src.tokenize import Tokens
 
 SURVEYS = (SurveyConfig("g", 480.7, 120, 0.02), SurveyConfig("r", 622.1, 80, 0.03))
 CFG = SimConfig(baseline_days=400.0)
@@ -252,7 +252,7 @@ def test_loader_epoch_refresh(records):
 
 
 def test_with_err_frames_carry_errors_as_extras():
-    from romae_lc import RoMAE
+    from src import RoMAE
 
     records = [normalize(r) for r in simulate(4, SURVEYS, CFG, seed=3)]
     cfg = FrameConfig(n_frames=3, window=30.0, with_err=True)

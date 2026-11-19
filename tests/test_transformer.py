@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from romae_lc.rope import BlockRope, layout
-from romae_lc.transformer import (
+from src.rope import BlockRope, layout
+from src.transformer import (
     SIZES,
     Transformer,
     TransformerConfig,

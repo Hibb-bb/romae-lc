@@ -6,8 +6,8 @@ from __future__ import annotations
 import numpy as np
 import torch
 
-from romae_lc import RoMAE, RoMAEForPreTraining
-from romae_lc.spectral import SpectralLayer, spectral_aux_loss
+from src import RoMAE, RoMAEForPreTraining
+from src.spectral import SpectralLayer, spectral_aux_loss
 
 ENC = dict(d_model=16, nhead=2, depth=2)
 
@@ -28,7 +28,7 @@ def test_spectrum_matches_lomb_scargle_peak():
     f_peak = layer.freqs[int(power.argmax())].item()
     assert abs(1.0 / f_peak - period) < 0.01
     # against the generalised Lomb-Scargle of the probe (same statistic up to the sampling correction)
-    from project.period_probe import gls_power
+    from experiments.period_probe import gls_power
 
     ref = gls_power(t, y - y.mean(), np.ones(n), layer.freqs.numpy().astype(np.float64))
     assert abs(1.0 / layer.freqs[int(ref.argmax())].item() - period) < 0.01

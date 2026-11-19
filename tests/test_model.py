@@ -7,9 +7,9 @@ import math
 import pytest
 import torch
 
-from romae_lc.model import RoMAE, RoMAEForClassification, RoMAEForPreTraining, gen_mask
-from romae_lc.rope import layout
-from romae_lc.transformer import TransformerConfig
+from src.model import RoMAE, RoMAEForClassification, RoMAEForPreTraining, gen_mask
+from src.rope import layout
+from src.transformer import TransformerConfig
 
 ENCODER = dict(d_model=32, nhead=2, depth=2)
 DECODER = dict(d_model=32, nhead=2, depth=1)
@@ -200,7 +200,7 @@ def test_per_layer_layouts_round_trip():
 
 
 def test_masked_decoder_matches_the_pretraining_model():
-    from romae_lc.model import MaskedDecoder
+    from src.model import MaskedDecoder
 
     mae = RoMAEForPreTraining(decoder=DECODER, encoder=ENCODER, mask_ratio=0.5)
     enc = RoMAE(encoder=ENCODER)
@@ -232,7 +232,7 @@ def test_masked_decoder_matches_the_pretraining_model():
 
 
 def test_masked_decoder_and_pretraining_over_a_per_layer_encoder():
-    from romae_lc.model import MaskedDecoder, decoder_layout
+    from src.model import MaskedDecoder, decoder_layout
 
     lays = per_layer_layouts()
     enc = RoMAE(encoder=ENCODER, rope=lays)
