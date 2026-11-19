@@ -165,6 +165,8 @@ The tag `pre-cleanup` holds the old tree. There are no shims: the old import pat
 | `romae_lc/lewm.py`, `romae_lc/lejepa.py`, `examples/`, `lomb_scargle.py` | `legacy/`, same path |
 | every other old file of `project/` | `legacy/project/`, same path (see `legacy/README.md`) |
 
+The `examples/` folder of today is new. It holds four small scripts and a toy recipe (see `examples/README.md`). The old examples are in `legacy/examples/`.
+
 ## `legacy/`
 
 Old code, frozen, with the old paths under `legacy/`: 28 modules in `legacy/project/`, 29 in

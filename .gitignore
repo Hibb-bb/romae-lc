@@ -16,3 +16,4 @@ results/
 .venv-x86/
 experiments/jobs/queue.txt
 .golden/
+examples/out/

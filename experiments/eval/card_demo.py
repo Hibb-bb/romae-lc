@@ -32,6 +32,8 @@ def main(argv=None):
     ap.add_argument("--grid", type=int, default=800, help="query tokens on the hidden stretch")
     ap.add_argument("--classes", default="EW/EB,EA,RRAB,RRC,ROT,DSCT,ELL,LPV")
     ap.add_argument("--n-stars", type=int, default=3000)
+    ap.add_argument("--min-seen", type=int, default=80, help="fewest points before the cut for a window to be picked")
+    ap.add_argument("--min-hidden", type=int, default=8, help="fewest hidden points for a window to be picked")
     ap.add_argument("--out", required=True)
     ap.add_argument("--seed", type=int, default=1)
     a = ap.parse_args(argv)
@@ -65,7 +67,7 @@ def main(argv=None):
         real = ~tok.pad_mask[0].numpy()
         seen = real & (t_days <= cfg.window - a.hide)
         hid = real & (t_days > cfg.window - a.hide)
-        if seen.sum() < 80 or hid.sum() < 8:
+        if seen.sum() < a.min_seen or hid.sum() < a.min_hidden:
             continue
         picked[c] = (it, b)
         if len(picked) == len(want):

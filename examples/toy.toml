@@ -1,0 +1,39 @@
+# toy: a very small token JEPA on simulated stars, for the examples. It trains on a CPU in about a minute.
+# It is the enc_j1 recipe (EMA target, 32-number projection, reconstruction head, spectral layer)
+# with the phase rope of enc_o3_ph, made small. Nothing here is tuned. The numbers it gives mean nothing.
+extends = "../experiments/recipes/enc_j1.toml"
+wandb_group = "toy"
+phase_rope = 4          # as in enc_o3_ph
+phase_freq = "local"
+
+[data]
+data = "sim"            # the simulator in src/data.py, no files needed
+n_sim = 300             # stars: 180 train, 60 validation, 60 test
+window = 200.0          # days per window (a simulated star spans 1000 days, with about 0.6 points per day)
+n_frames = 2            # windows per star per step
+min_tokens = 4
+max_tokens = 128
+
+[model]
+width = 32              # these three beat size = "wide" of base.toml
+depth = 2
+heads = 2
+dec_width = 48          # the predictor. 24 is too small for the phase rope
+dec_depth = 1
+dec_heads = 2
+jepa_proj_hidden = 64
+spectral_rel = 0.005    # a coarse period grid for the spectral layer: about 1,400 bins. The real runs use
+spectral_p = [0.1, 100.0]  # 0.0005 and 0.02 to 500 days (about 20,000 bins), which is slow on a CPU
+ladder_curves = 8       # stars used to measure the time ladder
+
+[train]
+steps = 200
+batch_size = 8
+warmup = 0.1
+log_every = 10
+
+[probes]                # the small probes that run during training
+probe_train = 64
+probe_val = 32
+val_objects = 60
+shuffle_objects = 16

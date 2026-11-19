@@ -8,6 +8,7 @@ This page tells you these things:
 
 - [What goes in src/ and what goes in experiments/](#what-goes-in-src-and-what-goes-in-experiments): the rule for new code.
 - [After merging](#after-merging): two commands to run once in the main checkout.
+- [Examples](#examples): four small scripts to start from. The first one runs in 2 to 3 minutes on a CPU.
 
 1. [Where is what](#1-where-is-what): one line per file.
 2. [How train / validation / test work](#2-how-train--validation--test-work): which step uses which split.
@@ -73,6 +74,23 @@ uv pip install -e .        # or: pip install -e .
 - The golden check reads the trained runs from `experiments/runs` of the main checkout when that
   folder exists, else from `project/runs`.
 
+## Examples
+
+`examples/` holds four small scripts. They only call code from `src/` and `experiments/`.
+Start with the first one. It needs no GPU and no data files.
+
+```bash
+python examples/01_toy_train_and_test.py     # train a tiny model on simulated stars, run the test card (2 to 3 minutes, CPU)
+bash   examples/02_train_real_run.sh         # a real run on ZTFxPC with Slurm, step by step (prints the steps)
+python examples/03_use_trained_encoder.py    # load a checkpoint, get features and the encoder's period estimate
+python examples/04_forecast_demo.py          # hide the end of a window, plot the forecast
+```
+
+- Examples 3 and 4 use the toy checkpoint of example 1 unless you give `--ckpt`.
+- Outputs go to `examples/out/` (not in git).
+- A toy model's numbers and plots mean nothing. They only show that the code runs.
+- `examples/README.md` says more about each one.
+
 ## 1. Where is what
 
 The order follows the data: records, windows, masks, model, training, checkpoints, evaluation.
@@ -131,6 +149,7 @@ The order follows the data: records, windows, masks, model, training, checkpoint
 | `experiments/jobs/demo.sh` | Slurm job: the forecast example plots |
 | `experiments/jobs/after_done.sh` | waits for a file, then submits a job |
 | `experiments/jobs/in_session.sh` | runs a command inside a running Slurm session named `debug` |
+| `examples/` | four small example scripts and the toy recipe `toy.toml`. See [Examples](#examples) |
 | `experiments/tests/` | tests of `experiments/`. `golden.py` is the before/after check of the clean-up |
 | `tests/` | tests of the library. `test_layering.py` checks that `src/` does not import `experiments/` or `legacy/` |
 | `experiments/runs/NAME/` | one folder per run (not in git): `args.json`, `log.jsonl`, `last.pt`, `mae.pt`, `DONE`, the latent caches |
