@@ -6,7 +6,8 @@ Every window of a frame sequence is a sample. Part of its tokens are hidden
 The JEPA predicts the latents of the hidden tokens (:mod:`experiments.jepa`); the
 plain masked autoencoder (:class:`~src.RoMAEForPreTraining`) predicts
 their magnitudes. ``--jepa-no-ema`` trains the JEPA on views of a window with
-SIGReg and no EMA target (:func:`experiments.jepa.forward_views`).
+SIGReg and no EMA target (:func:`experiments.jepa.forward_views`). ``--star-weight``
+adds the star-level LeJEPA term to it (:mod:`experiments.star`).
 ``--spectral-aux`` adds the cross-entropy of the spectral layer against the
 catalogue period (a training target only).
 
@@ -195,6 +196,11 @@ def add_train_args(parser) -> None:
     g.add_argument("--view-keep", type=float, default=0.15, help="--jepa-no-ema: share of the window's tokens in each view")
     g.add_argument("--local-span", type=float, nargs=2, default=(30.0, 80.0), metavar=("LO", "HI"), help="--jepa-no-ema: local view length, days")
     g.add_argument("--band-drop", type=float, default=0.2, help="--jepa-no-ema: chance that a view drops one band")
+    # the star-level LeJEPA term (experiments.star), added to the token-level loss of --jepa-no-ema
+    g.add_argument("--star-weight", type=float, default=0.0, help="--jepa-no-ema: loss += this weight x (star invariance + --star-lambda x star SIGReg); 0 = off")
+    g.add_argument("--star-lambda", type=float, default=0.02, help="--star-weight: weight of the star SIGReg inside the star term")
+    g.add_argument("--star-proj", type=int, nargs="+", default=(2048, 2048, 512), metavar="WIDTH", help="--star-weight: layer widths of the star projector, the last one is its output")
+    g.add_argument("--star-slices", type=int, default=1024, help="--star-weight: random directions of the star SIGReg")
     g.add_argument("--jepa-init", default=None, help="warm start the JEPA encoder (and the target copy) from this masked-autoencoder mae.pt")
     g.add_argument("--eval-every", type=int, default=2500)
     g.add_argument("--ckpt-every", type=int, default=1000)
@@ -240,6 +246,8 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
     stops the script like a bad flag does."""
     parser = build_parser()
     args = apply_recipe(parser, argv)
+    if args.star_weight > 0 and not (args.jepa and args.jepa_no_ema):
+        parser.error("--star-weight needs --jepa --jepa-no-ema")
     resolve_model_args(args)
     args.out = resolve_old_path(args.out)  # an old "project/runs/NAME" means "experiments/runs/NAME" now
     out = Path(args.out)
@@ -254,6 +262,8 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
             if k not in RUN_CONTROL:
                 setattr(args, k, v)
         args.recipe = ckpt["args"].get("recipe")  # the recipe of the run is the one it started with
+        if "star_weight" not in ckpt["args"]:  # a run from before the star-level term: it stays off
+            args.star_weight = 0.0
         print(f"resuming {last} at step {ckpt['step']}")
     return args, ckpt, parser.error
 
@@ -325,6 +335,7 @@ def build_model(args, ckpt, spec: TokenSpec, ladder: Ladder, fail: Callable) -> 
             ema=args.jepa_ema, ema_end=args.jepa_ema_end, loss=args.jepa_loss, use_target=not args.jepa_use_context, recon_weight=args.jepa_recon_weight,
             proj_dim=args.jepa_proj, proj_hidden=args.jepa_proj_hidden,
             phase_rope=args.phase_rope, phase_freq=args.phase_freq, no_ema=args.jepa_no_ema, sig_slices=args.sig_slices,
+            **(dict(star_proj=args.star_proj, star_slices=args.star_slices) if args.star_weight > 0 else {}),
         )  # fmt: skip
         if args.jepa_no_ema and (args.jepa_proj <= 0 or args.jepa_recon_weight > 0 or args.forecast_tail is not None):
             fail("--jepa-no-ema needs --jepa-proj > 0 and no reconstruction or forecast tail")
@@ -430,10 +441,11 @@ def window_loss(run: Run, frames, mode=None, periods_rows=None) -> torch.Tensor:
 
 
 def views_loss(run: Run, frames, periods_rows=None) -> torch.Tensor:
-    """The loss of the no-EMA recipe (``--jepa-no-ema``): prediction between views plus SIGReg (plus spectral aux)."""
+    """The loss of the no-EMA recipe (``--jepa-no-ema``): prediction between views plus SIGReg (plus spectral aux),
+    plus the star-level term when ``--star-weight`` is on."""
     args, aux_stats = run.args, run.aux_stats
     values_, positions_, pad_ = fuse_frames(frames)
-    l_pred, l_sig, l_aux, st_ = forward_views(
+    l_pred, l_sig, l_aux, st_, star = forward_views(
         run.model, values_, positions_, pad_, periods_rows.to(run.dev) if periods_rows is not None else None, args.views[0], args.views[1],
         args.view_keep, args.local_span, args.band_drop, args.window)  # fmt: skip
     loss_t = (1 - args.sig_lambda) * l_pred + args.sig_lambda * l_sig
@@ -444,6 +456,12 @@ def views_loss(run: Run, frames, periods_rows=None) -> torch.Tensor:
     aux_stats.setdefault("lejepa_sig", []).append(float(l_sig.detach()))
     for k_, v_ in st_.items():
         aux_stats.setdefault(f"lejepa_{k_}", []).append(v_)
+    if star is not None:  # the token-level loss above is unchanged; the star-level term is added to it
+        loss_t = loss_t + args.star_weight * (star["inv"] + args.star_lambda * star["sig"])
+        aux_stats.setdefault("star_inv", []).append(float(star["inv"].detach()))
+        aux_stats.setdefault("star_sig", []).append(float(star["sig"].detach()))
+        for k_, v_ in star["stats"].items():
+            aux_stats.setdefault(f"star_{k_}", []).append(v_)
     return loss_t
 
 
@@ -499,6 +517,7 @@ def log_train(run: Run, loss: float, rate: float, timer: StepTimer) -> None:
             "perf/data_frac": perf["data_frac"],
             "perf/seq_per_s": run.args.batch_size / max(rate, 1e-9),
             **{f"sys/{k}": v for k, v in gpu.items()},
+            **{f"train/{k}": float(np.mean(v)) for k, v in run.aux_stats.items() if k.startswith("star_") and v},
         },
         step=run.step,
     )

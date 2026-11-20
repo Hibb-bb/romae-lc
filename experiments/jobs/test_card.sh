@@ -21,8 +21,10 @@
 #   RF=1            also the random-forest reference (-> experiments/results/classify_rf_RUN)
 #   PERIOD_PROBE=1  also the period read-outs on VALIDATION (experiments.period_probe -> experiments/results/period_enc_RUN)
 #   CARD_ARGS       extra flags for experiments.eval.test_card (e.g. "--cards class period", "--force")
-#   VENV            the python environment (default .venv)
+#   VENV            the python environment (default .venv; without a .venv folder, /projects/bfrf/hibb/romae-lc/.venv)
 export OMP_NUM_THREADS=8 PYTHONUNBUFFERED=1 HF_DATASETS_DISABLE_PROGRESS_BARS=1
+# A checkout without its own .venv (this branch before the merge) uses the main checkout's.
+[ -d .venv ] || VENV=${VENV:-/projects/bfrf/hibb/romae-lc/.venv}
 source "${VENV:-.venv}/bin/activate"
 RF_FLAG=""
 [ "${RF:-0}" = 1 ] && RF_FLAG="--rf"

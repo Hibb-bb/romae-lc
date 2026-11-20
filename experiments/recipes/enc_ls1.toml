@@ -1,0 +1,13 @@
+# enc_ls1: enc_le1 plus a star-level LeJEPA term.
+# The token-level part is enc_le1 as it is: the predictor with the phase rope, SIGReg on 16 numbers,
+# and the spectral aux loss at 0.5.
+# The star-level part follows hchen38's implementation. Each view gives one vector per star: the mean
+# of its token latents. A projector (2048, 2048, 512) maps it. Every view is pulled to the mean of the
+# global views. SIGReg (1,024 slices) keeps the 512 numbers Gaussian over the stars of the batch.
+# The views, the steps and the batch are those of enc_le1. So the two runs differ only by this term.
+extends = "enc_le1.toml"
+wandb_group = "lejepa"
+
+[star]
+star_weight = 1.0       # loss = the enc_le1 loss + 1.0 x (star invariance + star_lambda x star SIGReg)
+star_lambda = 0.02

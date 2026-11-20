@@ -119,8 +119,9 @@ The order follows the data: records, windows, masks, model, training, checkpoint
 | views | `experiments/views.py` | global and local views of a window (`make_views`), for the no-EMA recipe |
 | model | `experiments/backbone.py` | the encoder sizes (`--size`) and the rotary time ladder |
 | model | `experiments/jepa.py` | the model: `TokenJEPA` (EMA and no-EMA), the predictor, `forward_views`, `sigreg` |
+| model | `experiments/star.py` | the star-level LeJEPA term (`--star-weight`): the star projector, its SIGReg, `star_loss` |
 | training | `experiments/recipe.py` | reads a recipe file (TOML) and turns it into training flags |
-| training | `experiments/recipes/` | one recipe file per run (`enc_j1`, `enc_o2_*`, `enc_o3_*`, `enc_le1`); `base.toml` and `from_j1.toml` are shared parts |
+| training | `experiments/recipes/` | one recipe file per run (`enc_j1`, `enc_o2_*`, `enc_o3_*`, `enc_le1`, `enc_ls1`); `base.toml` and `from_j1.toml` are shared parts |
 | training | `experiments/train.py` | the training script: flags, loop, validation every few steps, checkpoints |
 | training | `experiments/probes.py` | the small probes that run during training (linear class probe, log-period ridge, shuffle score, hand-feature baseline) |
 | training | `experiments/tracking.py` | wandb logging and step timers |
@@ -248,6 +249,21 @@ A recipe is a TOML file in `experiments/recipes/`. Its keys are the flags of `ex
 
 `python -m experiments.train --help` lists every flag.
 
+### The star-level term (`enc_ls1`)
+
+`enc_ls1` is `enc_le1` plus one more loss term, after hchen38's LeJEPA code. The token-level loss stays as it is.
+
+- Each view gives one vector per star: the mean of its token latents. A projector (`--star-proj`,
+  default 2048 2048 512) maps it. Every view is pulled to the mean of the global views, and SIGReg
+  (`--star-slices`, default 1024) keeps the projected vectors Gaussian over the stars of the batch.
+- The loss is the token-level loss plus `--star-weight` x (invariance + `--star-lambda` x SIGReg).
+  `--star-weight 0` is the default and means off. The term needs `--jepa-no-ema`.
+- The projector is used in training only. The probes and the test card read the encoder's token
+  latents, which is the vector before the projector.
+- The log has `star_inv`, `star_sig`, `star_z_std`, `star_pool_std` and `star_view_tokens`. A `star_z_std`
+  or `star_pool_std` that falls towards 0 means the stars collapse to one point.
+- The code is in `experiments/star.py`. Its SIGReg has another scale than the token-level one: it is multiplied by the number of stars.
+
 ### Train on the cluster
 
 Submit from the repo root. The script trains, and then runs the test card.
@@ -264,7 +280,8 @@ sbatch --job-name=enc_le1 --time=24:00:00 --export=ALL,MAX_LINKS=2,BUDGET=84000 
 - `BUDGET` is the training time of one job in seconds. `MAX_LINKS` is how many jobs the run may take.
   A later job resumes from `last.pt`.
 - `EVAL=0` trains only.
-- The script uses `.venv` in the repo root. Set `VENV` for another one.
+- The script uses `.venv` in the repo root. Set `VENV` for another one. A checkout without a `.venv`
+  folder uses `/projects/bfrf/hibb/romae-lc/.venv`.
 - The `enc_o2_*` and `enc_o3_*` recipes start from `experiments/runs/enc_j1/mae.pt`. That file has to exist.
 - `enc_j1` itself was trained by older code. Its recipe gives the same flags, not the same code.
   Keep its `mae.pt`. Training it again will not give the same weights.
@@ -288,6 +305,7 @@ python -m experiments.train --recipe experiments/recipes/enc_le1.toml --data sim
 ```
 
 On a busy login node, put `OMP_NUM_THREADS=4` in front. Without it the run can be many times slower.
+The same flags work with `enc_ls1.toml`. Add `--star-proj 64 64 32 --star-slices 64` to make the star projector small too.
 
 What a run folder holds:
 

@@ -21,6 +21,7 @@ No-EMA form (``no_ema``, LeJEPA): one encoder for both sides, gradients through 
 the projected token latents keeps them from collapsing. Training then uses :func:`forward_views`:
 2 global and 4 local views of a window, each with point and band dropout; the target of an observation is the
 mean of the global views' projected latents of it; the predictor predicts it from every view.
+With ``star_proj`` the model also has the star-level head of :mod:`experiments.star` (training only).
 
 The checkpoint has ``kind == "jepa"``; :func:`experiments.checkpoint.load_mae`
 rebuilds it and every loader and probe treats it like ``mae.pt``. By default
@@ -39,6 +40,7 @@ import torch.nn.functional as F
 from src.model import MAEOutput, RoMAEForPreTraining, attention_mask, gen_mask, spectral_frequency
 from src.spectral import spectral_aux_loss
 
+from experiments.star import SlicedEppsPulley, pool_views, star_loss, star_mlp
 from experiments.views import make_views, pack, take
 
 
@@ -86,6 +88,8 @@ class TokenJEPA(nn.Module):
         phase_freq: str = "local",
         no_ema: bool = False,
         sig_slices: int = 1024,
+        star_proj=(),
+        star_slices: int = 1024,
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -117,6 +121,15 @@ class TokenJEPA(nn.Module):
         # the hybrid loss: a second head on the predictor's outputs reconstructs the hidden brightness, weighted by recon_weight
         self.recon_head = nn.Linear(self.context.dec_cfg.d_model, 1) if self.recon_weight > 0 else None
         self.last_stats: dict = {}
+        # the star-level LeJEPA term (experiments.star): a projector on the mean token latent of a view, and its
+        # SIGReg with a step counter. Training only. Off (no module, no state-dict name) when star_proj is empty.
+        # Built last, so the weights above start the same with and without it.
+        self.star_dims, self.star_slices = tuple(int(x) for x in star_proj or ()), int(star_slices)
+        if self.star_dims:
+            self.star_proj = star_mlp([d, *self.star_dims])
+            self.star_sig = SlicedEppsPulley(self.star_slices)
+        else:
+            self.star_proj = self.star_sig = None
 
     # ---- what the loaders, probes and the pretraining script read
     @property
@@ -124,7 +137,8 @@ class TokenJEPA(nn.Module):
         return dict(ema=self.ema, ema_end=self.ema_end, loss=self.loss_kind, use_target=self.use_target, recon_weight=self.recon_weight, clean_target=self.clean_target,
                     proj_dim=self.proj_dim, proj_hidden=self.proj_hidden,
                     **({"phase_rope": self.phase_rope, "phase_freq": self.phase_freq} if self.phase_rope else {}),
-                    **({"no_ema": True, "sig_slices": self.sig_slices} if self.no_ema else {}))
+                    **({"no_ema": True, "sig_slices": self.sig_slices} if self.no_ema else {}),
+                    **({"star_proj": list(self.star_dims), "star_slices": self.star_slices} if self.star_dims else {}))
 
     @property
     def hparams(self) -> dict:
@@ -323,9 +337,11 @@ class TokenJEPA(nn.Module):
 
 def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob=2, n_loc=4, keep=0.15,
                   local_span=(30.0, 80.0), band_drop=0.2, window=250.0, sig_max_n=4096):
-    """The no-EMA multi-view loss (LeJEPA at the token level). Returns ``(pred, sigreg, spectral_aux, stats)``;
+    """The no-EMA multi-view loss (LeJEPA at the token level). Returns ``(pred, sigreg, spectral_aux, stats, star)``;
     the caller weights them. ``periods [b]`` (training-time catalogue period) feeds the spectral aux loss on the
-    global views; the phase rope uses the encoder's own frequency from the first global view."""
+    global views; the phase rope uses the encoder's own frequency from the first global view.
+    ``star`` is None without the star-level head. With it, ``star`` is ``dict(inv, sig, stats)``: the two terms
+    of :func:`experiments.star.star_loss` on the mean token latent of every view, and numbers to log."""
     enc = model.context
     b, n = pad.shape
     ts = enc.spectral.time_scale if enc.spectral is not None else 1.0
@@ -393,4 +409,11 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
                      z_std=float(z_all.std(0).mean()), pred_std=float(pred[:, w > 0].std(1).mean()))
         stats.update({f"period_{k}_global": v for k, v in hits(f_g).items()})
         stats.update({f"period_{k}_local": v for k, v in hits(f_l).items()})
-    return l_pred, l_sig, aux, stats
+    star = None
+    if model.star_proj is not None:
+        # one vector per (view, star): the mean of the view's token latents, before any projection
+        pool_g, cnt_g = pool_views(tok_g, vpg, n_glob)
+        pool_l, cnt_l = pool_views(tok_l, vpl, n_loc)
+        inv, s_sig, s_stats = star_loss(model.star_proj, model.star_sig, torch.cat([pool_g, pool_l]), n_glob)
+        star = dict(inv=inv, sig=s_sig, stats=dict(s_stats, view_tokens=float(torch.cat([cnt_g, cnt_l]).mean())))
+    return l_pred, l_sig, aux, stats, star

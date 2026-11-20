@@ -29,10 +29,12 @@
 #              (experiments/jobs/test_card.sh). EVERY link does this, so the evaluation also runs when the
 #              training finishes in a later link, and a link that finds the run already done only
 #              evaluates. The card skips what is already in its JSON. EVAL=0 trains only.
-#   VENV       the python environment (default .venv)
+#   VENV       the python environment (default .venv; without a .venv folder, /projects/bfrf/hibb/romae-lc/.venv)
 set -uo pipefail
 export HF_DATASETS_DISABLE_PROGRESS_BARS=1
 export OMP_NUM_THREADS=8 PYTHONUNBUFFERED=1
+# A checkout without its own .venv (this branch before the merge) uses the main checkout's.
+[ -d .venv ] || VENV=${VENV:-/projects/bfrf/hibb/romae-lc/.venv}
 source "${VENV:-.venv}/bin/activate"
 RECIPE=${1:?a recipe: a name in experiments/recipes or a .toml path}
 shift
