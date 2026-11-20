@@ -11,7 +11,13 @@
 #   It never enters the 16-number token projection or the token SIGReg.
 # - Global, local and thin views all give a star vector. Every one is pulled to the mean of the global views.
 # The encoder has a CLS token in every run, so no key turns it on.
-# The spectral aux loss (global views), the phase rope, the steps and the batch are those of enc_le1.
+# The spectral aux loss (global views) and the phase rope are those of enc_le1.
+# Memory: the spectral reader needs about 55 MB of GPU memory per view row (20,260 period bins, float32).
+# A view row is one view of one star, so a step holds views x batch rows. enc_ls1 has 6 x 256 = 1,536 rows
+# and fills the 95 GB card. enc_le2 has 8 views. With 256 stars (2,048 rows) it ran out of memory in step 1
+# (job 3643917). So this run has 160 stars per step: 8 x 160 = 1,280 rows, about 70 GB for the reader.
+# The rest is for the dense views in the transformer and the predictor.
+# 200 epochs = 200 x 42,871 stars / 160 stars per step = 53,600 steps.
 # Note: with view_keep 0.5 and a 60 to 200 day stretch, make_views clamps the kept share of the stretch
 # to 0.3-0.9. So a short stretch keeps 90 % of its points and holds less than half of the window's points.
 extends = "enc_le1.toml"
@@ -30,3 +36,9 @@ view_keep_thin = 0.12
 star_weight = 1.0       # loss = the token-level loss + 1.0 x (star invariance + star_lambda x star SIGReg)
 star_lambda = 0.02
 star_pool = "cls"       # the star vector is the CLS output
+
+[train]
+# 8 views x 256 stars did not fit on the GPU (job 3643917): the spectral layer's memory grows with the
+# number of view rows. 8 x 160 = 1,280 rows (enc_le1: 6 x 256 = 1,536). Steps keep the 200 epochs.
+batch_size = 160
+steps = 53600
