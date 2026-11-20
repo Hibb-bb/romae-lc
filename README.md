@@ -285,6 +285,10 @@ off by default, so `enc_le1` and `enc_ls1` compute what they did before.
 - The log also has `lejepa_view_tokens_thin`. `star_z_std` and `star_pool_std` still describe the global
   views. `star_view_tokens` is the mean over all views of the star-level term, the thin ones included.
 - A checkpoint stores `star_pool` only when it is `cls`. A run from before these flags resumes with them off.
+- GPU memory grows with the number of view rows (views x stars per step), not with the tokens. The spectral
+  reader needs about 55 MB per row. `enc_ls1` has 6 x 256 = 1,536 rows and fills the 95 GB card. `enc_le2` has
+  8 views, and 8 x 256 = 2,048 rows ran out of memory. So `enc_le2` has 160 stars per step (1,280 rows) and
+  53,600 steps, which is the same 200 epochs.
 
 ### Train on the cluster
 

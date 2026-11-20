@@ -274,10 +274,15 @@ def test_views_predict_local_counts_only_the_local_views(toy, monkeypatch):
 def test_enc_le2_recipe():
     le1, le2 = (vars(apply_recipe(train.build_parser(), ["--recipe", str(RECIPES / f"{n}.toml")])) for n in ("enc_le1", "enc_le2"))
     changed = {k for k in le1 if le1[k] != le2[k]}
-    assert changed == {"recipe", "views", "view_keep", "local_span", "star_weight", *NEW_FLAGS} - {"view_keep_thin"}  # 0.12 is the default
+    assert changed == {"recipe", "views", "view_keep", "local_span", "star_weight", "batch_size", "steps", *NEW_FLAGS} - {"view_keep_thin"}  # 0.12 is the default
     assert (list(le2["views"]), le2["view_keep"], list(le2["local_span"])) == ([2, 2], 0.5, [60.0, 200.0])
     assert {k: le2[k] for k in NEW_FLAGS} == NEW_FLAGS and (le2["star_weight"], le2["star_lambda"]) == (1.0, 0.02)
     assert le2["wandb_group"] == "lejepa" and le2["spectral_aux"] == 0.5 and le2["phase_rope"] == 4 and le2["jepa_proj"] == 16
+    # GPU memory: the spectral reader needs about 55 MB per view row. enc_ls1 (1,536 rows) fills the 95 GB card,
+    # and 2,048 rows ran out of memory (job 3643917). The dense views of enc_le2 need room on top of the reader.
+    view_rows = lambda a: (sum(a["views"]) + a["views_thin"]) * a["batch_size"]
+    assert view_rows(le1) == 1536 and view_rows(le2) <= 1280
+    assert 200 * 42871 / le2["batch_size"] <= le2["steps"] < 201 * 42871 / le2["batch_size"]  # 200 epochs
     # enc_le1 has the new options at the values that mean "as before"
     assert {k: le1[k] for k in NEW_FLAGS} == train.VIEW_OPTION_DEFAULTS
 
