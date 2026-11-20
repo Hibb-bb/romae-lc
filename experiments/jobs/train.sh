@@ -33,6 +33,7 @@
 set -uo pipefail
 export HF_DATASETS_DISABLE_PROGRESS_BARS=1
 export OMP_NUM_THREADS=8 PYTHONUNBUFFERED=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # fragmented GPU pool killed job 3638920
 # A checkout without its own .venv (this branch before the merge) uses the main checkout's.
 [ -d .venv ] || VENV=${VENV:-/projects/bfrf/hibb/romae-lc/.venv}
 source "${VENV:-.venv}/bin/activate"

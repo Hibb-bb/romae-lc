@@ -37,10 +37,15 @@ and ``main`` at the end ties them together.
 from __future__ import annotations
 
 import argparse
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
+
+# Set before torch starts CUDA. Without it the run can die of a fragmented GPU pool
+# (enc_ls1, job 3638920: out of memory with 17 GB reserved but unused).
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import torch
