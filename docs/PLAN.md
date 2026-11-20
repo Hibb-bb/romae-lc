@@ -229,6 +229,27 @@ gap = 30 % of points hidden at random; phase gap = 0.2 cycles hidden at the cata
 - 80 % hidden hurts everything. The phase band helps only the phase-gap test (0.61 vs 0.58).
 - Next: the token-level global / local views (above), on the rope recipe with the small predictor.
 
+### Token-level LeJEPA results (enc_le1, 11-20)
+
+enc_le1: no EMA, SIGReg on a 16-d token projection, 2 global + 4 local views, phase rope, spectral aux 0.5,
+33,500 steps from scratch. It has no recon head, so the forecast row is the decoder on the predicted latent;
+the o3_ph row next to it is the same read-out (not the recon head of the table above).
+
+| run | tail | gap 30 % | phase gap | class F1 (mean / attn) | logP rec10 (attn probe, test) | period within 10 % |
+|---|---|---|---|---|---|---|
+| o3_ph, predicted latent | 0.60 | 0.67 | 0.54 | 0.578 / 0.563 | 0.749 | 0.688 |
+| enc_le1, predicted latent | 0.25 | 0.25 | 0.23 | 0.564 / 0.525 | 0.695 | 0.601 |
+| enc_le1, target latent (ceiling) | 0.39 | 0.38 | 0.38 | | | |
+| window mean | 0.21 | 0.22 | 0.19 | | | |
+
+- Class F1 is close to o3_ph on the mean-pooled probe (0.564 vs 0.578), further back on the attention probe.
+- Period is behind (0.60 vs 0.69). Spectral peak within 10 % of the table period: 0.828 (o3_ph 0.851).
+- The forecast fails: 0.25, near the window mean. The ceiling is only 0.39, so the token latents themselves
+  do not hold the flux well. It is not only the predictor. Token phase R2 (h, ridge) 0.128 vs 0.152.
+- Next (11-20, left the token-only rule of the plan on the user's choice): enc_ls1 = enc_le1 + a star-level
+  term after hchen38 (mean-pooled view -> projector 2048-2048-512 -> invariance + SIGReg 0.02).
+  Reminder: J4 (CLS invariance + SIGReg on the EMA recipe) cost 0.05 F1.
+
 # Older plan: period and phase (2026-10-07 to 2026-10-28)
 
 ### Where we are
