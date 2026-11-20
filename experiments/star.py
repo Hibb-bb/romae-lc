@@ -1,7 +1,9 @@
 """The star-level LeJEPA term (``--star-weight``), next to the token-level loss.
 
 Every view of a window gives one vector per star: the mean of its token
-latents. A projector maps it to 512 numbers. Two terms act there:
+latents (``star_pool = "mean"``, the default) or the encoder's CLS output of
+the view (``star_pool = "cls"``). A projector maps it to 512 numbers. Two
+terms act there:
 
 - invariance: every view's projection is pulled to the mean projection of the
   global views of the same star;
@@ -12,7 +14,7 @@ This is a port of ``mlp``, ``EppsPulley``, ``SlicedEppsPulley`` and
 ``LeJEPA.loss_on_views`` from hchen38's ``loss_implementation.py``, without the
 cross heads, without the instrument predictor and without the multi-GPU code.
 :func:`experiments.jepa.forward_views` calls :func:`star_loss`. The probes
-never see the projector: they read the encoder's token latents.
+never see the projector: they read the encoder's outputs.
 """
 
 from __future__ import annotations
@@ -101,8 +103,14 @@ def pool_views(tokens: torch.Tensor, pad: torch.Tensor, n_views: int) -> tuple[t
     return pooled.view(n_views, -1, pooled.shape[-1]), cnt
 
 
+def cls_views(x: torch.Tensor, n_views: int) -> torch.Tensor:
+    """The CLS output of every view row: index 0 of the encoder output ``x [n_views * b, 1 + k, D]``, before
+    any projection. Gives ``[n_views, b, D]``."""
+    return x[:, 0].float().view(n_views, -1, x.shape[-1])
+
+
 def star_loss(proj: nn.Module, sig: SlicedEppsPulley, pooled: torch.Tensor, n_glob: int):
-    """``(invariance, SIGReg, stats)`` of the pooled view vectors ``pooled [V, b, D]`` (global views first).
+    """``(invariance, SIGReg, stats)`` of the star vectors of the views ``pooled [V, b, D]`` (global views first).
 
     As the reference's ``loss_on_views``: all V * b rows go through the projector as one batch. The centre of a
     star is the mean projection of its global views (not detached). Float32 also under bf16 autocast."""

@@ -22,6 +22,9 @@ the projected token latents keeps them from collapsing. Training then uses :func
 2 global and 4 local views of a window, each with point and band dropout; the target of an observation is the
 mean of the global views' projected latents of it; the predictor predicts it from every view.
 With ``star_proj`` the model also has the star-level head of :mod:`experiments.star` (training only).
+Options of :func:`forward_views` for the ``enc_le2`` recipe: dense global views (``keep_glob``), only the
+local views predict (``predict="local"``), thin views that feed only the star-level term (``n_thin``),
+and the CLS output as the star vector (``star_pool="cls"``).
 
 The checkpoint has ``kind == "jepa"``; :func:`experiments.checkpoint.load_mae`
 rebuilds it and every loader and probe treats it like ``mae.pt``. By default
@@ -40,7 +43,7 @@ import torch.nn.functional as F
 from src.model import MAEOutput, RoMAEForPreTraining, attention_mask, gen_mask, spectral_frequency
 from src.spectral import spectral_aux_loss
 
-from experiments.star import SlicedEppsPulley, pool_views, star_loss, star_mlp
+from experiments.star import SlicedEppsPulley, cls_views, pool_views, star_loss, star_mlp
 from experiments.views import make_views, pack, take
 
 
@@ -90,6 +93,7 @@ class TokenJEPA(nn.Module):
         sig_slices: int = 1024,
         star_proj=(),
         star_slices: int = 1024,
+        star_pool: str = "mean",
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -121,10 +125,18 @@ class TokenJEPA(nn.Module):
         # the hybrid loss: a second head on the predictor's outputs reconstructs the hidden brightness, weighted by recon_weight
         self.recon_head = nn.Linear(self.context.dec_cfg.d_model, 1) if self.recon_weight > 0 else None
         self.last_stats: dict = {}
-        # the star-level LeJEPA term (experiments.star): a projector on the mean token latent of a view, and its
+        # the star-level LeJEPA term (experiments.star): a projector on the star vector of a view, and its
         # SIGReg with a step counter. Training only. Off (no module, no state-dict name) when star_proj is empty.
         # Built last, so the weights above start the same with and without it.
+        # star_pool: the star vector is the mean token latent of the view ("mean") or its CLS output ("cls").
         self.star_dims, self.star_slices = tuple(int(x) for x in star_proj or ()), int(star_slices)
+        self.star_pool = str(star_pool)
+        if self.star_pool not in ("mean", "cls"):
+            raise ValueError(f"star_pool must be 'mean' or 'cls', got {star_pool!r}")
+        if self.star_pool == "cls" and not self.star_dims:
+            raise ValueError("star_pool='cls' needs the star-level head (star_proj)")
+        if self.star_pool == "cls" and not use_cls:
+            raise ValueError("star_pool='cls' needs the encoder's CLS token (use_cls=True)")
         if self.star_dims:
             self.star_proj = star_mlp([d, *self.star_dims])
             self.star_sig = SlicedEppsPulley(self.star_slices)
@@ -138,7 +150,9 @@ class TokenJEPA(nn.Module):
                     proj_dim=self.proj_dim, proj_hidden=self.proj_hidden,
                     **({"phase_rope": self.phase_rope, "phase_freq": self.phase_freq} if self.phase_rope else {}),
                     **({"no_ema": True, "sig_slices": self.sig_slices} if self.no_ema else {}),
-                    **({"star_proj": list(self.star_dims), "star_slices": self.star_slices} if self.star_dims else {}))
+                    **({"star_proj": list(self.star_dims), "star_slices": self.star_slices} if self.star_dims else {}),
+                    # only when it is not the default, so older code still loads the checkpoints of older recipes
+                    **({"star_pool": self.star_pool} if self.star_pool != "mean" else {}))
 
     @property
     def hparams(self) -> dict:
@@ -336,18 +350,36 @@ class TokenJEPA(nn.Module):
 
 
 def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob=2, n_loc=4, keep=0.15,
-                  local_span=(30.0, 80.0), band_drop=0.2, window=250.0, sig_max_n=4096):
+                  local_span=(30.0, 80.0), band_drop=0.2, window=250.0, sig_max_n=4096, keep_glob=None, n_thin=0,
+                  keep_thin=0.12, predict="all"):
     """The no-EMA multi-view loss (LeJEPA at the token level). Returns ``(pred, sigreg, spectral_aux, stats, star)``;
     the caller weights them. ``periods [b]`` (training-time catalogue period) feeds the spectral aux loss on the
     global views; the phase rope uses the encoder's own frequency from the first global view.
     ``star`` is None without the star-level head. With it, ``star`` is ``dict(inv, sig, stats)``: the two terms
-    of :func:`experiments.star.star_loss` on the mean token latent of every view, and numbers to log."""
+    of :func:`experiments.star.star_loss` on the star vector of every view, and numbers to log. The star vector
+    is the mean token latent of the view, or its CLS output with ``model.star_pool == "cls"``.
+
+    The options below are off by default.
+
+    - ``keep_glob``: the keep rate of the global views (None: ``keep``, as for the local views).
+    - ``predict``: ``"all"``: every view predicts the targets. ``"local"``: only the local views predict, and
+      the global views only give the targets. The prediction loss is a mean over the views that predict.
+    - ``n_thin``, ``keep_thin``: thin views (:func:`experiments.views.make_views`). The encoder encodes them, and
+      they add rows to the star-level term. They are not targets, the predictor never sees them, and their
+      tokens are not in the token SIGReg. They need the star-level head."""
     enc = model.context
     b, n = pad.shape
+    if predict not in ("all", "local"):
+        raise ValueError(f"predict must be 'all' or 'local', got {predict!r}")
+    if predict == "local" and n_loc < 1:
+        raise ValueError("predict='local' needs at least one local view")
+    if n_thin and model.star_proj is None:
+        raise ValueError("thin views only feed the star-level term: the model has no star head (star_proj)")
     ts = enc.spectral.time_scale if enc.spectral is not None else 1.0
     t_days = (positions[:, 0].float() - 1.0) * ts
-    keeps = make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_drop, window)
-    V = n_glob + n_loc
+    keeps = make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_drop, window,
+                       keep_glob=keep_glob, n_thin=n_thin, keep_thin=keep_thin)
+    V = n_glob + n_loc  # the views of the token-level loss; the thin views come after them in ``keeps``
 
     def encode(kv):  # kv [m, b, n] -> per view-row packed outputs
         m = kv.shape[0]
@@ -365,7 +397,7 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         aux = spectral_aux_loss(enc.spectral, periods.repeat(n_glob))
     f_g = spectral_frequency(enc.spectral, None, model.phase_freq).view(n_glob, b) if enc.spectral is not None else None
     f = f_g[0] if model.phase_rope else None
-    xl, pl, padl, ol, vpl = encode(keeps[n_glob:])
+    xl, pl, padl, ol, vpl = encode(keeps[n_glob:V])
     f_l = spectral_frequency(enc.spectral, None, model.phase_freq).view(n_loc, b) if enc.spectral is not None and n_loc else None
 
     def hits(fv):  # share of views whose frequency is within 2 % / 10 % of the catalogue's (monitoring only)
@@ -394,14 +426,16 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
     qo, qpad = pack(has_t)
     q_pos = positions.gather(2, qo[:, None].expand(-1, positions.shape[1], -1))
     Tq = T.gather(1, qo[..., None].expand(-1, -1, D))
-    # predictor from every view to every target position
+    # predictor from every view that predicts (all of them, or the local ones) to every target position
+    sources = ((xg, pg, padg, n_glob), (xl, pl, padl, n_loc))[1 if predict == "local" else 0:]
+    n_pred = sum(m for *_, m in sources)
     preds = []
-    for x, pc, padc, m in ((xg, pg, padg, n_glob), (xl, pl, padl, n_loc)):
+    for x, pc, padc, m in sources:
         hid = model._decode(x, pc, padc, q_pos.repeat(m, 1, 1), qpad.repeat(m, 1), None if f is None else f.repeat(m))
         preds.append(model.proj(enc.head(hid).float()).float())
-    pred = torch.cat(preds).view(V, b, -1, D)
+    pred = torch.cat(preds).view(n_pred, b, -1, D)
     w = (~qpad).float()
-    l_pred = (((pred - Tq[None]) ** 2).mean(-1) * w[None]).sum() / (w.sum() * V).clamp(min=1)
+    l_pred = (((pred - Tq[None]) ** 2).mean(-1) * w[None]).sum() / (w.sum() * n_pred).clamp(min=1)
     z_all = torch.cat([zg[~vpg], zl[~vpl]])
     l_sig = sigreg(z_all.float(), num_slices=model.sig_slices, max_n=sig_max_n)
     with torch.no_grad():
@@ -411,9 +445,18 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         stats.update({f"period_{k}_local": v for k, v in hits(f_l).items()})
     star = None
     if model.star_proj is not None:
-        # one vector per (view, star): the mean of the view's token latents, before any projection
-        pool_g, cnt_g = pool_views(tok_g, vpg, n_glob)
-        pool_l, cnt_l = pool_views(tok_l, vpl, n_loc)
-        inv, s_sig, s_stats = star_loss(model.star_proj, model.star_sig, torch.cat([pool_g, pool_l]), n_glob)
-        star = dict(inv=inv, sig=s_sig, stats=dict(s_stats, view_tokens=float(torch.cat([cnt_g, cnt_l]).mean())))
+        # one vector per (view, star), before any projection: the mean of the view's token latents, or its CLS output
+        rows = [(xg, tok_g, vpg, n_glob), (xl, tok_l, vpl, n_loc)]
+        if n_thin:
+            # The thin views are encoded here, after everything that reads the spectral layer's last output.
+            # They go nowhere but into the star-level term.
+            xt, _, _, _, vpt = encode(keeps[V:])
+            rows.append((xt, xt[:, 1:] if enc.use_cls else xt, vpt, n_thin))
+            stats["view_tokens_thin"] = float((~vpt).sum(1).float().mean())
+        if model.star_pool == "cls":
+            vecs, cnts = [cls_views(x, m) for x, _, _, m in rows], [(~vp).float().sum(1) for _, _, vp, _ in rows]
+        else:
+            vecs, cnts = zip(*(pool_views(tok, vp, m) for _, tok, vp, m in rows))
+        inv, s_sig, s_stats = star_loss(model.star_proj, model.star_sig, torch.cat(list(vecs)), n_glob)
+        star = dict(inv=inv, sig=s_sig, stats=dict(s_stats, view_tokens=float(torch.cat(list(cnts)).mean())))
     return l_pred, l_sig, aux, stats, star

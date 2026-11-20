@@ -121,7 +121,7 @@ The order follows the data: records, windows, masks, model, training, checkpoint
 | model | `experiments/jepa.py` | the model: `TokenJEPA` (EMA and no-EMA), the predictor, `forward_views`, `sigreg` |
 | model | `experiments/star.py` | the star-level LeJEPA term (`--star-weight`): the star projector, its SIGReg, `star_loss` |
 | training | `experiments/recipe.py` | reads a recipe file (TOML) and turns it into training flags |
-| training | `experiments/recipes/` | one recipe file per run (`enc_j1`, `enc_o2_*`, `enc_o3_*`, `enc_le1`, `enc_ls1`); `base.toml` and `from_j1.toml` are shared parts |
+| training | `experiments/recipes/` | one recipe file per run (`enc_j1`, `enc_o2_*`, `enc_o3_*`, `enc_le1`, `enc_ls1`, `enc_le2`); `base.toml` and `from_j1.toml` are shared parts |
 | training | `experiments/train.py` | the training script: flags, loop, validation every few steps, checkpoints |
 | training | `experiments/probes.py` | the small probes that run during training (linear class probe, log-period ridge, shuffle score, hand-feature baseline) |
 | training | `experiments/tracking.py` | wandb logging and step timers |
@@ -263,6 +263,28 @@ A recipe is a TOML file in `experiments/recipes/`. Its keys are the flags of `ex
 - The log has `star_inv`, `star_sig`, `star_z_std`, `star_pool_std` and `star_view_tokens`. A `star_z_std`
   or `star_pool_std` that falls towards 0 means the stars collapse to one point.
 - The code is in `experiments/star.py`. Its SIGReg has another scale than the token-level one: it is multiplied by the number of stars.
+
+### Dense, local and thin views, and the CLS as the star vector (`enc_le2`)
+
+`enc_le2` is `enc_le1` with other views and with a star-level term on the CLS token. Every option below is
+off by default, so `enc_le1` and `enc_ls1` compute what they did before.
+
+- Global views are dense: `--view-keep-global 0.8` keeps 80 % of the window's points. They give the targets.
+  Without the flag the global views use `--view-keep`, like the local views.
+- Local views are a 60 to 200 day stretch with about half of the window's points (`--local-span 60 200`,
+  `--view-keep 0.5`). With `--views-predict local` only they predict the targets. From a dense global view
+  the prediction would be a copy. The prediction loss is a mean over the views that predict. The token
+  SIGReg still reads the tokens of the global and the local views.
+- Thin views (`--views-thin 4`, `--view-keep-thin 0.12`) are the whole window with few points. The encoder
+  encodes them, and they only add rows to the star-level term. They are not targets, the predictor never
+  sees them, and their tokens are not in the token SIGReg. They need `--star-weight`.
+- `--star-pool cls`: the star vector of a view is the encoder's CLS output, not the mean of its token
+  latents. It goes through the star projector and has its own SIGReg there. It never enters the 16-number
+  token projection or the token SIGReg. The encoder has a CLS token in every run, so no flag turns it on.
+  The probes and the test card read this CLS output as the window vector.
+- The log also has `lejepa_view_tokens_thin`. `star_z_std` and `star_pool_std` still describe the global
+  views. `star_view_tokens` is the mean over all views of the star-level term, the thin ones included.
+- A checkpoint stores `star_pool` only when it is `cls`. A run from before these flags resumes with them off.
 
 ### Train on the cluster
 

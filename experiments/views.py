@@ -1,9 +1,10 @@
-"""Global and local views of a window, for the no-EMA recipe (``--jepa-no-ema``).
+"""Global, local and thin views of a window, for the no-EMA recipe (``--jepa-no-ema``).
 
 :func:`make_views` draws the keep masks: global views are the whole window
 thinned, local views are a short stretch thinned, and every view may drop
-one band. :func:`experiments.jepa.forward_views` encodes the views and computes
-the loss.
+one band. Thin views (``n_thin``, off by default) are the whole window with
+few points kept; they only feed the star-level term.
+:func:`experiments.jepa.forward_views` encodes the views and computes the loss.
 """
 
 from __future__ import annotations
@@ -27,25 +28,32 @@ def take(values, positions, order):
     return v, p
 
 
-def make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_drop, window, min_tokens=8):
-    """Keep masks ``[(n_glob + n_loc), b, n]`` of the views of one window batch. Global views: the whole window,
-    each real token kept with probability ``keep``. Local views: a stretch of ``local_span`` days around a random
-    real token, thinned so the view holds about ``keep`` of the window's tokens (kept share of the stretch between
-    0.3 and 0.9). Every view drops one band at random with probability ``band_drop``. A view with fewer than
-    ``min_tokens`` tokens takes ``min_tokens`` real tokens instead: random ones for a global view, the nearest to
-    the stretch's centre for a local view."""
+def make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_drop, window, min_tokens=8,
+               keep_glob=None, n_thin=0, keep_thin=0.12):
+    """Keep masks ``[(n_glob + n_loc + n_thin), b, n]`` of the views of one window batch, in that order.
+
+    - Global views: the whole window, each real token kept with probability ``keep_glob`` (None: ``keep``).
+    - Local views: a stretch of ``local_span`` days around a random real token, thinned so the view holds about
+      ``keep`` of the window's tokens (kept share of the stretch between 0.3 and 0.9).
+    - Thin views: the whole window, each real token kept with probability ``keep_thin``.
+
+    Every view drops one band at random with probability ``band_drop``. A view with fewer than ``min_tokens``
+    tokens takes ``min_tokens`` real tokens instead: random ones for a global or a thin view, the nearest to the
+    stretch's centre for a local view. The thin views are drawn last, so the global and local views of a seed
+    are the same with and without them."""
     b, n = pad.shape
     dev = pad.device
     real = ~pad
     n_real = real.sum(1).float()
+    keep_glob = keep if keep_glob is None else keep_glob
     out = []
-    for v in range(n_glob + n_loc):
+    for v in range(n_glob + n_loc + n_thin):
         r = torch.rand(b, n, device=dev)
         anchor_idx = torch.where(real, torch.rand(b, n, device=dev), torch.full((b, n), -1.0, device=dev)).argmax(1)
         anchor = t_days.gather(1, anchor_idx[:, None])
-        if v < n_glob:
-            kv = real & (r < keep)
-            dist = torch.rand(b, n, device=dev)  # a sparse global view tops up with random tokens, not a clump
+        if v < n_glob or v >= n_glob + n_loc:
+            kv = real & (r < (keep_glob if v < n_glob else keep_thin))
+            dist = torch.rand(b, n, device=dev)  # a sparse global or thin view tops up with random tokens, not a clump
         else:
             L = local_span[0] + (local_span[1] - local_span[0]) * torch.rand(b, 1, device=dev)
             s = anchor - L * torch.rand(b, 1, device=dev)

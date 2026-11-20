@@ -53,7 +53,7 @@ It does not import `experiments/` (`tests/test_layering.py` checks this). `docs/
 | `views.py` | 65 | `make_views`, `pack`, `take` |
 | `backbone.py` | 410 | `PRESETS`, `add_model_args`, `resolve_model_args`, `encoder_config`, `Ladder`, `get_ladder`, `measure_ladder`, `dense_ladder`, `deal_ladder`, `rope_geometry`, `rope_layouts` |
 | `jepa.py` | 396 | `TokenJEPA`, `forward_views`, `sigreg` |
-| `star.py` | 118 | `star_mlp`, `EppsPulley`, `SlicedEppsPulley`, `pool_views`, `star_loss` (the star-level term, `--star-weight`) |
+| `star.py` | 118 | `star_mlp`, `EppsPulley`, `SlicedEppsPulley`, `pool_views`, `cls_views`, `star_loss` (the star-level term, `--star-weight`) |
 | `recipe.py` | 85 | `apply_recipe`, `read_recipe`, `recipe_files`, `recipe_text` |
 | `train.py` | 781 | in file order: `RUN_CONTROL`, `check_resumable`, `add_train_args`, `build_parser`, `read_flags` / `build_tokens`, `build_loaders` / `build_model` / `Run`, `window_loss`, `views_loss`, `train_step`, `train_loop` / `validation_losses`, `evaluate`, `baseline` / `save`, `restore`, `finish` / `main` |
 | `probes.py` | 267 | `probe`, `probe_metrics`, `linear_probe`, `ridge_r2`, `shuffle_score`, `baseline_probe`, `hand_features`, `embed_records` |
@@ -72,6 +72,7 @@ It does not import `experiments/` (`tests/test_layering.py` checks this). `docs/
 | `enc_o3_ph.toml`, `enc_o3_fcph.toml`, `enc_o3_fcph80.toml`, `enc_o3_fcph_pband.toml` | the option 3 runs. `enc_o3_ph` extends `from_j1.toml`, `enc_o3_fcph` extends `enc_o3_ph`, the last two extend `enc_o3_fcph` |
 | `enc_le1.toml` | the no-EMA run with views and SIGReg. Extends `base.toml` |
 | `enc_ls1.toml` | `enc_le1` plus the star-level LeJEPA term (`experiments/star.py`). Extends `enc_le1.toml` |
+| `enc_le2.toml` | `enc_le1` with dense global views, medium local views that predict, thin views, and a star-level term on the CLS output. Extends `enc_le1.toml` |
 
 ### What a checkpoint holds (`mae.pt`, `last.pt`)
 

@@ -115,6 +115,11 @@ REMOVED_OPTIONS = dict(
 )  # fmt: skip
 
 
+#: Flags that came after the first no-EMA runs, with the value that means "as before". A checkpoint without
+#: them resumes with these values, whatever the command line or the recipe says now.
+VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_thin=0, view_keep_thin=0.12, star_pool="mean")
+
+
 def check_resumable(ckpt: dict) -> None:
     """Stop when ``ckpt`` was trained with an option this script no longer has."""
     saved = ckpt["args"]
@@ -201,11 +206,19 @@ def add_train_args(parser) -> None:
     g.add_argument("--view-keep", type=float, default=0.15, help="--jepa-no-ema: share of the window's tokens in each view")
     g.add_argument("--local-span", type=float, nargs=2, default=(30.0, 80.0), metavar=("LO", "HI"), help="--jepa-no-ema: local view length, days")
     g.add_argument("--band-drop", type=float, default=0.2, help="--jepa-no-ema: chance that a view drops one band")
+    g.add_argument("--view-keep-global", type=float, default=None, help="--jepa-no-ema: keep rate of the global views (default: --view-keep)")
+    g.add_argument("--views-predict", choices=["all", "local"], default="all",
+                   help="--jepa-no-ema: which views predict the targets. local = only the local views; the global views then only give the targets")
+    g.add_argument("--views-thin", type=int, default=0,
+                   help="--star-weight: this many thin views per window (the whole window, few points). They only add rows to the star-level term; 0 = off")
+    g.add_argument("--view-keep-thin", type=float, default=0.12, help="--views-thin: keep rate of the thin views")
     # the star-level LeJEPA term (experiments.star), added to the token-level loss of --jepa-no-ema
     g.add_argument("--star-weight", type=float, default=0.0, help="--jepa-no-ema: loss += this weight x (star invariance + --star-lambda x star SIGReg); 0 = off")
     g.add_argument("--star-lambda", type=float, default=0.02, help="--star-weight: weight of the star SIGReg inside the star term")
     g.add_argument("--star-proj", type=int, nargs="+", default=(2048, 2048, 512), metavar="WIDTH", help="--star-weight: layer widths of the star projector, the last one is its output")
     g.add_argument("--star-slices", type=int, default=1024, help="--star-weight: random directions of the star SIGReg")
+    g.add_argument("--star-pool", choices=["mean", "cls"], default="mean",
+                   help="--star-weight: the star vector of a view: the mean of its token latents, or the encoder's CLS output")
     g.add_argument("--jepa-init", default=None, help="warm start the JEPA encoder (and the target copy) from this masked-autoencoder mae.pt")
     g.add_argument("--eval-every", type=int, default=2500)
     g.add_argument("--ckpt-every", type=int, default=1000)
@@ -253,6 +266,12 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
     args = apply_recipe(parser, argv)
     if args.star_weight > 0 and not (args.jepa and args.jepa_no_ema):
         parser.error("--star-weight needs --jepa --jepa-no-ema")
+    if args.views_thin > 0 and args.star_weight <= 0:
+        parser.error("--views-thin needs --star-weight > 0 (thin views only feed the star-level term)")
+    if args.star_pool != "mean" and args.star_weight <= 0:
+        parser.error("--star-pool cls needs --star-weight > 0")
+    if args.views_predict == "local" and args.views[1] < 1:
+        parser.error("--views-predict local needs at least one local view (--views)")
     resolve_model_args(args)
     args.out = resolve_old_path(args.out)  # an old "project/runs/NAME" means "experiments/runs/NAME" now
     out = Path(args.out)
@@ -269,6 +288,9 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
         args.recipe = ckpt["args"].get("recipe")  # the recipe of the run is the one it started with
         if "star_weight" not in ckpt["args"]:  # a run from before the star-level term: it stays off
             args.star_weight = 0.0
+        for k, v in VIEW_OPTION_DEFAULTS.items():  # a run from before these options: they stay off
+            if k not in ckpt["args"]:
+                setattr(args, k, v)
         print(f"resuming {last} at step {ckpt['step']}")
     return args, ckpt, parser.error
 
@@ -340,7 +362,7 @@ def build_model(args, ckpt, spec: TokenSpec, ladder: Ladder, fail: Callable) -> 
             ema=args.jepa_ema, ema_end=args.jepa_ema_end, loss=args.jepa_loss, use_target=not args.jepa_use_context, recon_weight=args.jepa_recon_weight,
             proj_dim=args.jepa_proj, proj_hidden=args.jepa_proj_hidden,
             phase_rope=args.phase_rope, phase_freq=args.phase_freq, no_ema=args.jepa_no_ema, sig_slices=args.sig_slices,
-            **(dict(star_proj=args.star_proj, star_slices=args.star_slices) if args.star_weight > 0 else {}),
+            **(dict(star_proj=args.star_proj, star_slices=args.star_slices, star_pool=args.star_pool) if args.star_weight > 0 else {}),
         )  # fmt: skip
         if args.jepa_no_ema and (args.jepa_proj <= 0 or args.jepa_recon_weight > 0 or args.forecast_tail is not None):
             fail("--jepa-no-ema needs --jepa-proj > 0 and no reconstruction or forecast tail")
@@ -447,12 +469,14 @@ def window_loss(run: Run, frames, mode=None, periods_rows=None) -> torch.Tensor:
 
 def views_loss(run: Run, frames, periods_rows=None) -> torch.Tensor:
     """The loss of the no-EMA recipe (``--jepa-no-ema``): prediction between views plus SIGReg (plus spectral aux),
-    plus the star-level term when ``--star-weight`` is on."""
+    plus the star-level term when ``--star-weight`` is on. ``--view-keep-global``, ``--views-predict``,
+    ``--views-thin`` and ``--star-pool`` change the views and the star vector (:func:`experiments.jepa.forward_views`)."""
     args, aux_stats = run.args, run.aux_stats
     values_, positions_, pad_ = fuse_frames(frames)
     l_pred, l_sig, l_aux, st_, star = forward_views(
         run.model, values_, positions_, pad_, periods_rows.to(run.dev) if periods_rows is not None else None, args.views[0], args.views[1],
-        args.view_keep, args.local_span, args.band_drop, args.window)  # fmt: skip
+        args.view_keep, args.local_span, args.band_drop, args.window,
+        keep_glob=args.view_keep_global, n_thin=args.views_thin, keep_thin=args.view_keep_thin, predict=args.views_predict)  # fmt: skip
     loss_t = (1 - args.sig_lambda) * l_pred + args.sig_lambda * l_sig
     if l_aux is not None and args.spectral_aux > 0:
         loss_t = loss_t + args.spectral_aux * l_aux

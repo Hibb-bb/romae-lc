@@ -1,0 +1,32 @@
+# enc_le2: enc_le1 with dense global views, medium local views, thin views and a star-level term on the CLS token.
+# How it differs from enc_le1:
+# - The 2 global views keep 80 % of the window's points (enc_le1: 15 %). They only give the targets.
+# - The 2 local views are a 60 to 200 day stretch with about half of the window's points (enc_le1: 4 views,
+#   30 to 80 days, 15 %). Only they predict the targets. From a dense global view the prediction would be a copy.
+#   The token SIGReg still reads the tokens of the global and the local views.
+# - 4 thin views: the whole window with 12 % of its points. They only feed the star-level term.
+# How it differs from enc_ls1:
+# - The star vector of a view is the encoder's CLS output, not the mean of its token latents.
+#   The CLS goes through the star projector (2048, 2048, 512) and has its own SIGReg there.
+#   It never enters the 16-number token projection or the token SIGReg.
+# - Global, local and thin views all give a star vector. Every one is pulled to the mean of the global views.
+# The encoder has a CLS token in every run, so no key turns it on.
+# The spectral aux loss (global views), the phase rope, the steps and the batch are those of enc_le1.
+# Note: with view_keep 0.5 and a 60 to 200 day stretch, make_views clamps the kept share of the stretch
+# to 0.3-0.9. So a short stretch keeps 90 % of its points and holds less than half of the window's points.
+extends = "enc_le1.toml"
+wandb_group = "lejepa"
+
+[views]
+views = [2, 2]          # global, local
+view_keep_global = 0.8  # share of the window's points in a global view
+view_keep = 0.5         # share of the window's points in a local view
+local_span = [60.0, 200.0]  # days
+views_predict = "local" # the global views only give the targets
+views_thin = 4          # thin views, for the star-level term only
+view_keep_thin = 0.12
+
+[star]
+star_weight = 1.0       # loss = the token-level loss + 1.0 x (star invariance + star_lambda x star SIGReg)
+star_lambda = 0.02
+star_pool = "cls"       # the star vector is the CLS output
