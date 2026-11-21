@@ -250,6 +250,23 @@ the o3_ph row next to it is the same read-out (not the recon head of the table a
   term after hchen38 (mean-pooled view -> projector 2048-2048-512 -> invariance + SIGReg 0.02).
   Reminder: J4 (CLS invariance + SIGReg on the EMA recipe) cost 0.05 F1.
 
+### Token + star-level LeJEPA results (enc_ls1, 11-20)
+
+enc_ls1 = enc_le1 + the star-level term (weight 1.0, SIGReg 0.02). Same views, steps and batch. Test split.
+
+| run | tail | gap 30 % | phase gap | class F1 (mean / attn) | logP rec10 (attn / mean) | peak within 10 % |
+|---|---|---|---|---|---|---|
+| enc_le1 | 0.25 | 0.25 | 0.23 | 0.564 / 0.525 | 0.695 / 0.689 | 0.828 |
+| enc_ls1 | 0.19 | 0.22 | 0.21 | 0.552 / 0.529 | 0.652 / 0.622 | 0.832 |
+| enc_ls1, target latent (ceiling) | 0.31 | 0.34 | 0.34 | | | |
+| window mean | 0.21 | 0.22 | 0.19 | | | |
+
+- The star term did not help. Class F1 is the same within the seed spread (mean probe 0.552 +- 0.018).
+- Period by the probe is worse (0.65 vs 0.70). Token phase R2 (h, ridge) 0.117 vs 0.128.
+- The forecast is at or below the window mean, and the ceiling fell (0.31 vs 0.39): the token latents hold
+  the flux less well than in enc_le1.
+- The first job died of GPU memory at step 7,400 (fragmented pool); fixed with expandable_segments.
+
 # Older plan: period and phase (2026-10-07 to 2026-10-28)
 
 ### Where we are
