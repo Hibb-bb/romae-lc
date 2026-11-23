@@ -1,0 +1,514 @@
+"""CPU tests of the tied target (``--target-tied``, recipes enc_lt1 and enc_lts1): the target of a point is a
+small network on the point's own values, SIGReg is on these targets, and the prediction loss counts only the
+points that the predicting view did not keep."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from pathlib import Path
+
+import pytest
+import torch
+
+from experiments import jepa, train
+from experiments.checkpoint import load_encoder
+from experiments.jepa import TokenJEPA, forward_views, sigreg
+from experiments.recipe import apply_recipe
+from experiments.star import cls_views, pool_views, star_loss
+from experiments.tests.test_le2 import TOY
+from experiments.views import make_views, pack, take
+from src.model import spectral_frequency
+from src.spectral import spectral_aux_loss
+
+RECIPES = Path(train.__file__).parent / "recipes"
+VIEWS = dict(n_glob=2, n_loc=2, keep=0.5, local_span=(1.0, 3.0), window=5.0)
+TIED_KEYS = ("lejepa_pred", "lejepa_sig", "lejepa_tied_std", "lejepa_pred_std", "lejepa_hidden_share", "lejepa_pred_r2",
+             "lejepa_view_tokens_global", "lejepa_view_tokens_local", "lejepa_target_share")  # fmt: skip
+STAR_KEYS = ("star_inv", "star_sig", "star_z_std", "star_pool_std", "star_view_tokens")
+
+
+def rows(out, kind):
+    return [r for r in map(json.loads, open(out / "log.jsonl")) if r["kind"] == kind]
+
+
+# ``forward_views`` as it was before the tied target (commit 4165d98), to compare the numbers with the option off.
+def old_forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob=2, n_loc=4, keep=0.15,
+                  local_span=(30.0, 80.0), band_drop=0.2, window=250.0, sig_max_n=4096, keep_glob=None, n_thin=0,
+                  keep_thin=0.12, predict="all"):
+    """The no-EMA multi-view loss (LeJEPA at the token level). Returns ``(pred, sigreg, spectral_aux, stats, star)``;
+    the caller weights them. ``periods [b]`` (training-time catalogue period) feeds the spectral aux loss on the
+    global views; the phase rope uses the encoder's own frequency from the first global view.
+    ``star`` is None without the star-level head. With it, ``star`` is ``dict(inv, sig, stats)``: the two terms
+    of :func:`experiments.star.star_loss` on the star vector of every view, and numbers to log. The star vector
+    is the mean token latent of the view, or its CLS output with ``model.star_pool == "cls"``.
+
+    The options below are off by default.
+
+    - ``keep_glob``: the keep rate of the global views (None: ``keep``, as for the local views).
+    - ``predict``: ``"all"``: every view predicts the targets. ``"local"``: only the local views predict, and
+      the global views only give the targets. The prediction loss is a mean over the views that predict.
+    - ``n_thin``, ``keep_thin``: thin views (:func:`experiments.views.make_views`). The encoder encodes them, and
+      they add rows to the star-level term. They are not targets, the predictor never sees them, and their
+      tokens are not in the token SIGReg. They need the star-level head."""
+    enc = model.context
+    b, n = pad.shape
+    if predict not in ("all", "local"):
+        raise ValueError(f"predict must be 'all' or 'local', got {predict!r}")
+    if predict == "local" and n_loc < 1:
+        raise ValueError("predict='local' needs at least one local view")
+    if n_thin and model.star_proj is None:
+        raise ValueError("thin views only feed the star-level term: the model has no star head (star_proj)")
+    ts = enc.spectral.time_scale if enc.spectral is not None else 1.0
+    t_days = (positions[:, 0].float() - 1.0) * ts
+    keeps = make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_drop, window,
+                       keep_glob=keep_glob, n_thin=n_thin, keep_thin=keep_thin)
+    V = n_glob + n_loc  # the views of the token-level loss; the thin views come after them in ``keeps``
+
+    def encode(kv):  # kv [m, b, n] -> per view-row packed outputs
+        m = kv.shape[0]
+        kk = kv.reshape(m * b, n)
+        order, vpad = pack(kk)
+        vals, pos = take(values.repeat(m, 1, 1), positions.repeat(m, 1, 1), order)
+        x = enc.embed(vals, pos)
+        x, pos_c, pad_c = enc.add_cls(x, pos, vpad)
+        x = enc.run_transformer(x, pos_c, pad_c, vals)
+        return x, pos_c, pad_c, order, vpad
+
+    xg, pg, padg, og, vpg = encode(keeps[:n_glob])
+    aux = None
+    if periods is not None and enc.spectral is not None:
+        aux = spectral_aux_loss(enc.spectral, periods.repeat(n_glob))
+    f_g = spectral_frequency(enc.spectral, None, model.phase_freq).view(n_glob, b) if enc.spectral is not None else None
+    f = f_g[0] if model.phase_rope else None
+    xl, pl, padl, ol, vpl = encode(keeps[n_glob:V])
+    f_l = spectral_frequency(enc.spectral, None, model.phase_freq).view(n_loc, b) if enc.spectral is not None and n_loc else None
+
+    def hits(fv):  # share of views whose frequency is within 2 % / 10 % of the catalogue's (monitoring only)
+        if periods is None or fv is None:
+            return {}
+        ok = torch.isfinite(periods) & (periods > 0)
+        if not ok.any():
+            return {}
+        rel = (fv[:, ok].float() * periods[ok].float()[None] - 1.0).abs()
+        return dict(hit2=float((rel < 0.02).float().mean()), hit10=float((rel < 0.1).float().mean()))
+    tok_g = xg[:, 1:] if enc.use_cls else xg
+    tok_l = xl[:, 1:] if enc.use_cls else xl
+    zg = model.proj(tok_g.float()).float()  # [G b, kg, D]; float32 under autocast too
+    zl = model.proj(tok_l.float()).float()
+    D = zg.shape[-1]
+    # targets in the window layout: the mean of the global views' projected latents
+    zsum = zg.new_zeros(b, n, D)
+    cnt = zg.new_zeros(b, n)
+    for g in range(n_glob):
+        rows = slice(g * b, (g + 1) * b)
+        w = (~vpg[rows]).float()
+        zsum.scatter_add_(1, og[rows][..., None].expand(-1, -1, D), zg[rows] * w[..., None])
+        cnt.scatter_add_(1, og[rows], w)
+    has_t = cnt > 0
+    T = zsum / cnt.clamp(min=1)[..., None]
+    qo, qpad = pack(has_t)
+    q_pos = positions.gather(2, qo[:, None].expand(-1, positions.shape[1], -1))
+    Tq = T.gather(1, qo[..., None].expand(-1, -1, D))
+    # predictor from every view that predicts (all of them, or the local ones) to every target position
+    sources = ((xg, pg, padg, n_glob), (xl, pl, padl, n_loc))[1 if predict == "local" else 0:]
+    n_pred = sum(m for *_, m in sources)
+    preds = []
+    for x, pc, padc, m in sources:
+        hid = model._decode(x, pc, padc, q_pos.repeat(m, 1, 1), qpad.repeat(m, 1), None if f is None else f.repeat(m))
+        preds.append(model.proj(enc.head(hid).float()).float())
+    pred = torch.cat(preds).view(n_pred, b, -1, D)
+    w = (~qpad).float()
+    l_pred = (((pred - Tq[None]) ** 2).mean(-1) * w[None]).sum() / (w.sum() * n_pred).clamp(min=1)
+    z_all = torch.cat([zg[~vpg], zl[~vpl]])
+    l_sig = sigreg(z_all.float(), num_slices=model.sig_slices, max_n=sig_max_n)
+    with torch.no_grad():
+        stats = dict(view_tokens_global=float((~vpg).sum(1).float().mean()), view_tokens_local=float((~vpl).sum(1).float().mean()), target_share=float(has_t.sum() / (~pad).sum()),
+                     z_std=float(z_all.std(0).mean()), pred_std=float(pred[:, w > 0].std(1).mean()))
+        stats.update({f"period_{k}_global": v for k, v in hits(f_g).items()})
+        stats.update({f"period_{k}_local": v for k, v in hits(f_l).items()})
+    star = None
+    if model.star_proj is not None:
+        # one vector per (view, star), before any projection: the mean of the view's token latents, or its CLS output
+        rows = [(xg, tok_g, vpg, n_glob), (xl, tok_l, vpl, n_loc)]
+        if n_thin:
+            # The thin views are encoded here, after everything that reads the spectral layer's last output.
+            # They go nowhere but into the star-level term.
+            xt, _, _, _, vpt = encode(keeps[V:])
+            rows.append((xt, xt[:, 1:] if enc.use_cls else xt, vpt, n_thin))
+            stats["view_tokens_thin"] = float((~vpt).sum(1).float().mean())
+        if model.star_pool == "cls":
+            vecs, cnts = [cls_views(x, m) for x, _, _, m in rows], [(~vp).float().sum(1) for _, _, vp, _ in rows]
+        else:
+            vecs, cnts = zip(*(pool_views(tok, vp, m) for _, tok, vp, m in rows))
+        inv, s_sig, s_stats = star_loss(model.star_proj, model.star_sig, torch.cat(list(vecs)), n_glob)
+        star = dict(inv=inv, sig=s_sig, stats=dict(s_stats, view_tokens=float(torch.cat(list(cnts)).mean())))
+    return l_pred, l_sig, aux, stats, star
+
+
+# ------------------------------------------------------------------------------------------------ fixtures
+
+
+@pytest.fixture(scope="module")
+def lt1_run(tmp_path_factory):
+    """A toy training run of the enc_lt1 recipe: 4 steps on simulated stars."""
+    out = tmp_path_factory.mktemp("lt1") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_lt1.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+@pytest.fixture(scope="module")
+def lts1_run(tmp_path_factory):
+    """The same for enc_lts1 (the tied target plus the star-level term)."""
+    out = tmp_path_factory.mktemp("lts1") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_lts1.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def token_batch(n_channels, seed=3):
+    """``(values, positions, pad, periods)``: 4 windows of 40 points, one of them with padding."""
+    g = torch.Generator().manual_seed(seed)
+    values = torch.randn(4, 40, n_channels, generator=g)
+    positions = torch.cat([torch.sort(torch.rand(4, 1, 40, generator=g) * 5, -1).values + 1, torch.full((4, 1, 40), 472.0)], 1)
+    pad = torch.zeros(4, 40, dtype=torch.bool)
+    pad[1, 30:] = True
+    return values, positions, pad, torch.tensor([0.7, 3.0, 1.1, 2.0])
+
+
+@pytest.fixture()
+def toy(lt1_run):
+    """``(tied-target model, values, positions, pad, periods)``."""
+    enc, meta = load_encoder(str(lt1_run / "mae.pt"), "cpu")
+    return (enc.model, *token_batch(meta.spec.n_channels))
+
+
+def run_views(model, batch, seed=0, **kw):
+    torch.manual_seed(seed)
+    with torch.no_grad():
+        return forward_views(model, *batch, **dict(VIEWS, **kw))
+
+
+def spy(monkeypatch, model):
+    """Record what ``forward_views`` gives to SIGReg, to the token projection and to the predictor."""
+    seen = dict(sig=[], proj=[], qpad=[])
+    sig, proj, decode = jepa.sigreg, model.proj, model._decode
+
+    class Proj(torch.nn.Module):
+        def forward(self, x):
+            seen["proj"].append(proj(x))
+            return seen["proj"][-1]
+
+    monkeypatch.setattr(jepa, "sigreg", lambda z, **kw: (seen["sig"].append(z.clone()), sig(z, **kw))[1])
+    monkeypatch.setattr(model, "proj", Proj())
+    monkeypatch.setattr(model, "_decode", lambda x, pc, padc, q_pos, qpad, f=None: (seen["qpad"].append(qpad), decode(x, pc, padc, q_pos, qpad, f))[1])
+    return seen
+
+
+# ---------------------------------------------------------------------------------------------- the target
+
+
+def test_the_model_has_a_target_network_on_the_value_channels(toy):
+    model, values, *_ = toy
+    c = values.shape[-1]
+    assert model.target_tied and model.jepa_hparams["target_tied"] is True and model.proj_dim == 2
+    lin = [m for m in model.tied if isinstance(m, torch.nn.Linear)]
+    assert [(m.in_features, m.out_features) for m in lin] == [(c, 16), (16, 16), (16, 2)]  # n_channels -> hidden -> hidden -> proj_dim
+    assert [type(m).__name__ for m in model.tied] == ["Linear", "GELU", "Linear", "GELU", "Linear"]
+    for amp in (False, True):  # float32, also under bf16 autocast
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+            t = model.tied_target(values)
+        assert t.dtype == torch.float32 and t.shape == (4, 40, 2)
+    # the option needs the no-EMA form and a projection
+    ckpt = dict(backbone=model.hparams, mae=dict(decoder=model.dec_cfg, mask_ratio=model.mask_ratio), jepa=dict(model.jepa_hparams))
+    with pytest.raises(ValueError, match="target_tied"):
+        TokenJEPA(**ckpt["backbone"], **ckpt["mae"], **{k: v for k, v in ckpt["jepa"].items() if k not in ("no_ema", "sig_slices")})
+    with pytest.raises(ValueError, match="target_tied"):
+        TokenJEPA(**ckpt["backbone"], **ckpt["mae"], **dict(ckpt["jepa"], proj_dim=0))
+
+
+def test_target_depends_only_on_the_points_own_values(toy, monkeypatch):
+    model, values, positions, pad, periods = toy
+    seen = spy(monkeypatch, model)
+    run_views(model, (values, positions, pad, periods))
+    base = seen["sig"][0]
+    # SIGReg reads the tied targets of the real points of the window, and nothing else
+    assert len(seen["sig"]) == 1 and torch.equal(base, model.tied(values)[~pad])
+    assert len(seen["proj"]) == 2  # the token projection only runs on the predictions (global and local views)
+    # other times, another band, other views, no periods: the same targets
+    moved = positions.clone()
+    moved[:, 0] = torch.sort(torch.rand(4, 40) * 5, -1).values + 1
+    moved[:, 1] = 620.0
+    run_views(model, (values, moved, pad, None), seed=5, keep=0.3)
+    assert torch.equal(seen["sig"][1], base)
+    # a new value at one point changes the target of that point only
+    changed = values.clone()
+    changed[2, 7] += 1.0
+    run_views(model, (changed, positions, pad, periods))
+    row = int((~pad)[:2].sum()) + 7
+    diff = (seen["sig"][2] != base).any(1)
+    assert diff[row] and int(diff.sum()) == 1
+    # a point alone gives the same target as the point inside its window
+    assert torch.allclose(model.tied_target(values[2, 7]), model.tied_target(values)[2, 7], atol=1e-6)
+
+
+def test_targets_are_not_detached(toy):
+    model, *batch = toy
+    model.requires_grad_(True).train()
+    for amp in (False, True):  # the GPU run trains under bf16 autocast
+        torch.manual_seed(0)
+        with torch.autocast("cpu", dtype=torch.bfloat16, enabled=amp):
+            l_pred, l_sig, aux, stats, star = forward_views(model, *batch, **VIEWS)
+        assert star is None and l_pred.dtype == l_sig.dtype == torch.float32 and torch.isfinite(l_pred + l_sig + aux)
+        for loss in (l_pred, l_sig):  # both terms reach the target network
+            model.zero_grad()
+            loss.backward(retain_graph=True)
+            assert model.tied[0].weight.grad.abs().sum() > 0
+        assert model.proj[0].weight.grad is None  # SIGReg is not on the encoder tokens or on the predictions
+        model.zero_grad()
+        l_pred.backward()
+        assert model.proj[0].weight.grad.abs().sum() > 0 and model.context.projection.weight.grad.abs().sum() > 0
+        assert set(stats) >= {"tied_std", "pred_std", "hidden_share", "pred_r2", "target_share"} and "z_std" not in stats
+
+
+# ------------------------------------------------------------------------------------------------ the loss
+
+
+def fixed_views(monkeypatch, keeps):
+    monkeypatch.setattr(jepa, "make_views", lambda *a, **kw: keeps.clone())
+
+
+def test_kept_points_do_not_count_in_the_loss(toy, monkeypatch):
+    model, values, positions, pad, periods = toy
+    real = ~pad
+    g = torch.Generator().manual_seed(1)
+    keeps = (torch.rand(4, 4, 40, generator=g) < 0.5) & real[None]  # 2 global and 2 local views
+    fixed_views(monkeypatch, keeps)
+    seen = spy(monkeypatch, model)
+    for predict, views in (("all", keeps), ("local", keeps[2:])):
+        for v in seen.values():
+            v.clear()
+        out = run_views(model, (values, positions, pad, periods), predict=predict)
+        has_t = keeps[:2].any(0)  # the query points: in at least one global view
+        qo, qpad = pack(has_t)
+        assert all(torch.equal(q[:4], qpad) for q in seen["qpad"])
+        D = seen["proj"][0].shape[-1]
+        pred = torch.cat(seen["proj"]).view(len(views), 4, -1, D)
+        target = model.tied(values).gather(1, qo[..., None].expand(-1, -1, D))
+        err = ((pred - target[None]) ** 2).mean(-1)
+        kept = views.gather(2, qo[None].expand(len(views), -1, -1))
+        count = (~qpad)[None] & ~kept
+        assert 0 < count.sum() < (~qpad).sum() * len(views)
+        assert torch.allclose(out[0], err[count].mean(), rtol=1e-5)
+        assert not torch.allclose(out[0], err[(~qpad)[None].expand_as(count)].mean(), rtol=1e-3)  # not the mean over all pairs
+        st = out[3]
+        assert st["hidden_share"] == pytest.approx(float(count.sum() / ((~qpad).sum() * len(views))))
+        assert st["target_share"] == pytest.approx(float(has_t.sum() / real.sum()))
+        t_cnt = target[None].expand_as(pred)[count]
+        assert st["pred_r2"] == pytest.approx(1 - float(err[count].mean()) / float(t_cnt.var(0).mean()), rel=1e-4)
+        assert st["tied_std"] == pytest.approx(float(model.tied(values)[real].std(0).mean()), rel=1e-5)
+        # the error at a kept point does not matter: a wrong prediction there gives the same loss
+        proj = model.proj
+
+        class Wrong(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.i = 0
+
+            def forward(self, x):
+                out = proj(x)
+                m = out.shape[0] // 4
+                k = kept[self.i : self.i + m].reshape(m * 4, -1)
+                self.i += m
+                return out + 100.0 * k[..., None].float()
+
+        monkeypatch.setattr(model, "proj", Wrong())
+        again = run_views(model, (values, positions, pad, periods), predict=predict)
+        monkeypatch.setattr(model, "proj", proj)
+        assert torch.allclose(again[0], out[0], rtol=1e-5)
+
+
+def test_no_nan_when_a_view_keeps_every_query(toy, monkeypatch):
+    model, values, positions, pad, periods = toy
+    real = ~pad
+    model.requires_grad_(True).train()
+    # every view is the whole window: no pair is left to predict
+    fixed_views(monkeypatch, real[None].repeat(4, 1, 1))
+    torch.manual_seed(0)
+    l_pred, l_sig, aux, stats, _ = forward_views(model, values, positions, pad, periods, **VIEWS)
+    assert float(l_pred.detach()) == 0.0 and torch.isfinite(l_sig) and stats["hidden_share"] == 0.0 and stats["pred_r2"] == 0.0
+    assert all(torch.isfinite(torch.tensor(v)) for v in stats.values())
+    model.zero_grad()
+    (l_pred + l_sig).backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    # the local views keep every query and the global views do not: only the global views count
+    g = torch.Generator().manual_seed(2)
+    keeps = real[None].repeat(4, 1, 1)
+    keeps[:2] &= torch.rand(2, 4, 40, generator=g) < 0.5
+    fixed_views(monkeypatch, keeps)
+    both = run_views(model, (values, positions, pad, periods), predict="all")
+    local = run_views(model, (values, positions, pad, periods), predict="local")
+    assert float(both[0]) > 0 and 0 < both[3]["hidden_share"] < 0.5
+    assert float(local[0]) == 0.0 and local[3]["hidden_share"] == 0.0 and torch.isfinite(local[1])
+
+
+def test_masked_forward_returns_the_tied_target(toy):
+    model, values, positions, pad, _ = toy
+    model.eval()
+    g = torch.Generator().manual_seed(0)
+    mask = torch.zeros_like(pad)
+    for i in range(4):
+        mask[i, torch.randperm(30, generator=g)[:12]] = True  # 12 real points hidden in every row
+    with torch.no_grad():
+        out = model(values, positions, pad, mask)
+    hidden = values[mask].reshape(4, 12, -1)
+    assert out.target.shape == out.pred.shape == (4, 12, 2) and torch.equal(out.target, model.tied(hidden))
+    assert torch.isfinite(out.loss) and model.last_stats["target_std"] > 0
+    # the target does not move with the visible points or the positions; the prediction does
+    other = values.clone()
+    other[~mask] += 1.0
+    with torch.no_grad():
+        out2 = model(other, positions, pad, mask)
+    assert torch.equal(out2.target, out.target) and not torch.allclose(out2.pred, out.pred)
+    # the prediction is the projected predictor output, as for a model without the option
+    plain = TokenJEPA(**model.hparams, decoder=model.dec_cfg, mask_ratio=model.mask_ratio, **{k: v for k, v in model.jepa_hparams.items() if k != "target_tied"})
+    plain.load_state_dict({k: v for k, v in model.state_dict().items() if not k.startswith("tied.")})
+    plain.eval()
+    with torch.no_grad():
+        out3 = plain(values, positions, pad, mask)
+    assert torch.equal(out3.pred, out.pred) and not torch.allclose(out3.target, out.target)
+
+
+# ------------------------------------------------------------------------------------------ the option off
+
+
+def test_option_off_gives_the_numbers_of_the_old_code(toy, lts1_run):
+    _, *batch = toy
+    for run in (lts1_run, None):  # with and without the star-level head
+        tied = toy[0] if run is None else load_encoder(str(run / "mae.pt"), "cpu")[0].model
+        hp = {k: v for k, v in tied.jepa_hparams.items() if k != "target_tied"}
+        off = TokenJEPA(**tied.hparams, decoder=tied.dec_cfg, mask_ratio=tied.mask_ratio, **hp)
+        off.load_state_dict({k: v for k, v in tied.state_dict().items() if not k.startswith("tied.")})
+        assert off.tied is None and not off.target_tied and "target_tied" not in off.jepa_hparams
+        assert not any(k.startswith("tied") for k in off.state_dict())
+        for seed, kw in enumerate((dict(VIEWS), dict(VIEWS, predict="local", keep_glob=0.8), dict(VIEWS, n_loc=4, keep=0.3))):
+            for periods in (batch[3], None):
+                outs = []
+                for fn in (old_forward_views, forward_views):
+                    m = copy.deepcopy(off)  # the star SIGReg counts its calls
+                    torch.manual_seed(seed)
+                    with torch.no_grad():
+                        outs.append(fn(m, *batch[:3], periods, **kw))
+                    state = torch.get_rng_state()
+                    outs.append(state)
+                (a, sa), (b, sb) = (outs[0], outs[1]), (outs[2], outs[3])
+                assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and torch.equal(sa, sb)  # bit for bit, the same random draws
+                assert (a[2] is None and b[2] is None) or torch.equal(a[2], b[2])
+                assert a[3] == b[3] and list(a[3]) == list(b[3]) and "tied_std" not in b[3]
+                if run is not None:
+                    assert torch.equal(a[4]["inv"], b[4]["inv"]) and torch.equal(a[4]["sig"], b[4]["sig"]) and a[4]["stats"] == b[4]["stats"]
+                else:
+                    assert a[4] is None and b[4] is None
+        # the tied model on the same batch gives other numbers
+        torch.manual_seed(0)
+        with torch.no_grad():
+            assert not torch.equal(forward_views(copy.deepcopy(tied), *batch, **VIEWS)[0], outs[2][0])
+
+
+# ------------------------------------------------------------------------------- recipe, training, checkpoint
+
+
+def test_recipes():
+    le1, ls1, lt1, lts1 = (vars(apply_recipe(train.build_parser(), ["--recipe", str(RECIPES / f"{n}.toml")])) for n in ("enc_le1", "enc_ls1", "enc_lt1", "enc_lts1"))
+    assert {k for k in le1 if le1[k] != lt1[k]} == {"recipe", "target_tied", "jepa_proj"}
+    assert lt1["target_tied"] is True and lt1["jepa_proj"] == 2 and le1["target_tied"] is False and le1["jepa_proj"] == 16
+    assert {k for k in lt1 if lt1[k] != lts1[k]} == {"recipe", "star_weight"}
+    assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
+    assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
+    assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False)
+
+
+def test_target_tied_needs_no_ema(capsys):
+    for flags in (["--jepa"], []):
+        with pytest.raises(SystemExit):
+            train.main(flags + ["--target-tied", "--out", "/nonexistent/never_made"])
+        assert "--target-tied needs --jepa --jepa-no-ema" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["enc_lt1", "enc_lts1"])
+def test_toy_run_trains_saves_loads_and_resumes(name, request):
+    out = request.getfixturevalue("lt1_run" if name == "enc_lt1" else "lts1_run")
+    star = name == "enc_lts1"
+    keys = TIED_KEYS + (STAR_KEYS if star else ())
+    tr, ev = rows(out, "train"), rows(out, "eval")
+    assert tr and all(k in r for r in tr for k in keys) and all(k in ev[-1] for k in keys)
+    assert all(torch.isfinite(torch.tensor([r["loss"]] + [r[k] for k in keys])).all() for r in tr)
+    assert not any("lejepa_z_std" in r for r in tr) and star == any("star_inv" in r for r in tr)
+    assert all(0 < r["lejepa_hidden_share"] < 1 and r["lejepa_pred_r2"] < 1 for r in tr)
+    ckpt = torch.load(out / "mae.pt", map_location="cpu", weights_only=False)
+    assert ckpt["step"] == 4 and ckpt["jepa"]["target_tied"] is True and ckpt["jepa"]["proj_dim"] == 2
+    assert ckpt["args"]["target_tied"] is True and f"{name}.toml" in ckpt["recipe"] and "enc_lt1.toml" in ckpt["recipe"]
+    assert ("star_proj" in ckpt["jepa"]) == star
+    tied_keys = [k for k in ckpt["state_dict"] if k.startswith("tied.")]
+    assert tied_keys == [f"tied.{i}.{p}" for i in (0, 2, 4) for p in ("weight", "bias")]
+    # save -> load: the target network comes back; the probes read the encoder width
+    enc, meta = load_encoder(str(out / "mae.pt"), "cpu")
+    model = enc.model
+    assert model.target_tied and all(torch.equal(v, ckpt["state_dict"][k]) for k, v in model.state_dict().items())
+    values, positions, pad, _ = token_batch(meta.spec.n_channels)
+    assert model.tied[0].in_features == meta.spec.n_channels and enc.backbone(values, positions, pad).shape == (4, 24)
+    # the target network is trained: it is in the optimizer, and its weights moved from the start
+    last = torch.load(out / "last.pt", map_location="cpu", weights_only=False)
+    n_opt = sum(len(g["params"]) for g in last["opt"]["param_groups"])
+    assert n_opt == sum(p.requires_grad for p in TokenJEPA.from_checkpoint(ckpt).parameters())
+    # a resume without the recipe goes on with the checkpoint's flags
+    os.remove(out / "DONE")
+    train.main(TOY + ["--steps", "6", "--out", str(out)])
+    more = torch.load(out / "mae.pt", map_location="cpu", weights_only=False)
+    assert more["step"] == 6 and more["jepa"] == ckpt["jepa"] and more["args"]["target_tied"] is True and more["recipe"] == ckpt["recipe"]
+    assert all(k in r and torch.isfinite(torch.tensor(r["loss"])) for r in rows(out, "train")[len(tr):] for k in keys)
+    assert all(not torch.equal(more["state_dict"][k], ckpt["state_dict"][k]) for k in tied_keys)
+    if star:
+        assert int(more["state_dict"]["star_sig.step"]) == 6
+
+
+def test_resume_of_an_older_checkpoint_keeps_the_option_off(tmp_path):
+    from experiments.tests.test_star import NOEMA as BASE
+
+    out = tmp_path / "old"
+    NOEMA = BASE + ["--spectral-rel", "0.005", "--spectral-p", "0.1", "100"]  # a coarse period grid, to be quick
+    train.main(NOEMA + ["--steps", "2", "--out", str(out)])
+    last = torch.load(out / "last.pt", map_location="cpu", weights_only=False)
+    assert "target_tied" not in last["jepa"] and last["args"].pop("target_tied") is False  # as a checkpoint from before the flag
+    assert not any(k.startswith("tied") for k in last["state_dict"])
+    torch.save(last, out / "last.pt")
+    enc, _ = load_encoder(last, "cpu")  # the old checkpoint loads, and the option is off
+    assert enc.model.tied is None and not enc.model.target_tied
+    os.remove(out / "DONE")
+    train.main(NOEMA + ["--target-tied", "--steps", "4", "--out", str(out)])
+    again = torch.load(out / "mae.pt", map_location="cpu", weights_only=False)
+    assert again["step"] == 4 and again["args"]["target_tied"] is False and "target_tied" not in again["jepa"]
+    assert list(again["state_dict"]) == list(last["state_dict"])
+    assert all("lejepa_z_std" in r and "lejepa_tied_std" not in r for r in rows(out, "train"))
+
+
+# ------------------------------------------------------------------------------------------- token_spread
+
+
+def test_token_spread_reports_the_target_network(lt1_run):
+    from experiments.data import data_args_from, load_data
+    from experiments.eval import token_spread
+    from experiments.eval.common_eval import window_dataset
+
+    enc, meta = load_encoder(str(lt1_run / "mae.pt"), "cpu")
+    recs = load_data(data_args_from(meta.args), splits=("validation",))["validation"]
+    ds = window_dataset("validation", recs, meta.cfg, 0.25)
+    for keep in (1.0, 0.5):
+        h, z, t, m, star, win = token_spread.embed(enc.model, ds, meta.spec, meta.cfg.min_tokens, len(recs), 2, keep, 0, "cpu")
+        assert len(m) > 50 and t.shape == (len(m), 2) and z.shape == (len(m), 2) and h.shape == (len(m), 24)
+        assert 0 < token_spread.within_share(t, win) <= 1.0
+    # a model without the option has no "t"
+    plain = TokenJEPA(**enc.model.hparams, decoder=enc.model.dec_cfg, mask_ratio=enc.model.mask_ratio,
+                      **{k: v for k, v in enc.model.jepa_hparams.items() if k != "target_tied"})  # fmt: skip
+    assert token_spread.embed(plain.eval(), ds, meta.spec, meta.cfg.min_tokens, len(recs), 2, 1.0, 0, "cpu")[2] is None

@@ -14,6 +14,9 @@ projection ``z = proj(h)`` (the space of the loss):
                  Fit on 70 % of the stars, scored on the others.
   std            mean per-dimension standard deviation (SIGReg wants 1 for z).
 
+For a model with the tied target (``--target-tied``) the same three numbers are also given for the target
+network ``t = tied(values)``, the target of the loss. SIGReg wants a std of 1 for ``t`` there, not for ``z``.
+
 ``--keep 0.15`` also encodes thinned windows (a random 15 % of the points, as in the training views).
 
     python -m experiments.eval.token_spread --ckpts experiments/runs/enc_le1/mae.pt --out experiments/results/token_spread.json
@@ -34,12 +37,14 @@ from experiments.windows import make_collate
 
 @torch.no_grad()
 def embed(model, ds, spec, min_tokens, n_stars, wins_per_star, keep, seed, dev):
-    """Per real (kept) token: h, z (or None), the standardised magnitude, the star and the window."""
+    """Per real (kept) token: h, z (or None), the tied target t (or None), the standardised magnitude, the star
+    and the window."""
     rng = np.random.default_rng(seed)
     g = torch.Generator().manual_seed(seed)
     loader = DataLoader(Subset(ds, pick_windows(ds, n_stars, wins_per_star, rng)), 128, shuffle=False, num_workers=0, collate_fn=make_collate(spec))
     proj = getattr(model, "proj", None)
-    H, Z, M, STAR, WIN = [], [], [], [], []
+    tied = getattr(model, "tied", None)  # the target network of a tied-target model
+    H, Z, T, M, STAR, WIN = [], [], [], [], [], []
     n_win = 0
     for b in loader:
         tok = b["tokens"]
@@ -60,11 +65,13 @@ def embed(model, ds, spec, min_tokens, n_stars, wins_per_star, keep, seed, dev):
         H.append(x[real].cpu())
         if proj is not None:
             Z.append(proj(x).float()[real].cpu())
+        if tied is not None:
+            T.append(model.tied_target(tok.values.to(dev))[real].cpu())
         M.append(((mag - mean) / std)[real].cpu())
         STAR.append(torch.as_tensor(b["obj"].numpy(), device=dev)[:, None].expand_as(mag)[real].cpu())
         WIN.append(widx[real].cpu())
     cat = lambda v: torch.cat(v).numpy()
-    return cat(H), (cat(Z) if Z else None), cat(M), cat(STAR), cat(WIN)
+    return cat(H), (cat(Z) if Z else None), (cat(T) if T else None), cat(M), cat(STAR), cat(WIN)
 
 
 def within_share(x, win):
@@ -103,9 +110,9 @@ def main(argv=None):
         enc, meta = load_encoder(ck, dev)
         ds = window_dataset("validation", stars.recs, meta.cfg, 0.25)
         for keep in args.keep:
-            h, z, m, star, win = embed(enc.backbone.model, ds, meta.spec, meta.cfg.min_tokens, len(stars.recs), args.wins_per_star, keep, args.seed, dev)
+            h, z, t, m, star, win = embed(enc.backbone.model, ds, meta.spec, meta.cfg.min_tokens, len(stars.recs), args.wins_per_star, keep, args.seed, dev)
             res = {"n_tokens": int(len(m)), "n_windows": int(len(np.unique(win)))}
-            for name, x in (("h", h), ("z", z)):
+            for name, x in (("h", h), ("z", z), ("t", t)):
                 if x is None:
                     continue
                 res[name] = {"dim": int(x.shape[1]), "within_share": within_share(x, win), "r2_zmag": r2_mag(x, m, star, stars.train),

@@ -73,6 +73,8 @@ It does not import `experiments/` (`tests/test_layering.py` checks this). `docs/
 | `enc_le1.toml` | the no-EMA run with views and SIGReg. Extends `base.toml` |
 | `enc_ls1.toml` | `enc_le1` plus the star-level LeJEPA term (`experiments/star.py`). Extends `enc_le1.toml` |
 | `enc_le2.toml` | `enc_le1` with dense global views, medium local views that predict, thin views, and a star-level term on the CLS output. Extends `enc_le1.toml` |
+| `enc_lt1.toml` | `enc_le1` with the tied target: the target of a point is a small network on its own values, with 2 numbers. Extends `enc_le1.toml` |
+| `enc_lts1.toml` | `enc_lt1` plus the star-level term of `enc_ls1`. Extends `enc_lt1.toml` |
 
 ### What a checkpoint holds (`mae.pt`, `last.pt`)
 

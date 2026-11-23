@@ -1,0 +1,12 @@
+# enc_lts1: enc_lt1 plus the star-level LeJEPA term of enc_ls1.
+# The token-level part is enc_lt1 as it is: the tied target with 2 numbers.
+# The star-level part is that of enc_ls1: each view gives one vector per star, the mean of its ENCODER
+# token latents. A projector (2048, 2048, 512) maps it. Every view is pulled to the mean of the global
+# views. SIGReg (1,024 slices) keeps the 512 numbers Gaussian over the stars of the batch.
+# So enc_lts1 is to enc_lt1 what enc_ls1 is to enc_le1.
+extends = "enc_lt1.toml"
+wandb_group = "lejepa"
+
+[star]
+star_weight = 1.0       # loss = the enc_lt1 loss + 1.0 x (star invariance + star_lambda x star SIGReg)
+star_lambda = 0.02

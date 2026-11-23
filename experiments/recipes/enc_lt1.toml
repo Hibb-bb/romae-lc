@@ -1,0 +1,22 @@
+# enc_lt1: enc_le1 with a tied target.
+# What was measured on enc_le1 and enc_ls1 (experiments/eval/token_spread.py): the model gives every point
+# of a star the same 16 numbers. The target of a point was the encoder's own output at that point, so
+# "one code per star" made the prediction loss small without any brightness in it.
+# How it differs from enc_le1:
+# - The target of a point is a small network on the point's own values (magnitude and error), and on
+#   nothing else: no time, no band, no other point, no encoder output. To predict it, the predictor has
+#   to know the brightness at that time.
+# - SIGReg is on these targets (all real points of the window), not on the encoder tokens.
+# - The prediction loss counts only the points that the predicting view did not keep. A kept point's
+#   value is in the view's input, so predicting it is a copy.
+# - The projection has 2 numbers, not 16. The target reads two numbers (magnitude, error), so a 2-number
+#   Gaussian target can be reached exactly. With 16, SIGReg would ask for something that a function of
+#   two inputs cannot give.
+# The views, the predictor, the phase rope, the spectral aux loss, the batch and the steps are those of enc_le1.
+# The number to watch in the log is lejepa_pred_r2: 0 means the predictor gives the mean target.
+extends = "enc_le1.toml"
+wandb_group = "lejepa"
+
+[jepa]
+target_tied = true      # the target of a point = a small network on its own values
+jepa_proj = 2           # width of the target and of the prediction

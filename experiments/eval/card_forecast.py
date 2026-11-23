@@ -21,6 +21,8 @@ Rows:
   predicted latent [mlp]     an MLP decoder of the predicted latent (the projection), fitted on the TARGET
                              latents of the decoder stars' hidden tokens: is the predicted latent decodable?
   target latent [mlp]        the same decoder on the target encoder's own latent (it SAW m_j): the ceiling
+                             (a tied-target model, --target-tied: the target is its target network on the
+                             hidden point's own values, so the ceiling is how well that network keeps m_j)
   window mean                the mean magnitude of the visible tokens
   Fourier fit (f window)     4 harmonics at the context encoder's frequency estimate, fitted to the visible tokens
   Fourier fit (catalogue f)  the same at the catalogue frequency (a reference, evaluation only)

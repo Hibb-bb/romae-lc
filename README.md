@@ -121,7 +121,7 @@ The order follows the data: records, windows, masks, model, training, checkpoint
 | model | `experiments/jepa.py` | the model: `TokenJEPA` (EMA and no-EMA), the predictor, `forward_views`, `sigreg` |
 | model | `experiments/star.py` | the star-level LeJEPA term (`--star-weight`): the star projector, its SIGReg, `star_loss` |
 | training | `experiments/recipe.py` | reads a recipe file (TOML) and turns it into training flags |
-| training | `experiments/recipes/` | one recipe file per run (`enc_j1`, `enc_o2_*`, `enc_o3_*`, `enc_le1`, `enc_ls1`, `enc_le2`); `base.toml` and `from_j1.toml` are shared parts |
+| training | `experiments/recipes/` | one recipe file per run (`enc_j1`, `enc_o2_*`, `enc_o3_*`, `enc_le1`, `enc_ls1`, `enc_le2`, `enc_lt1`, `enc_lts1`); `base.toml` and `from_j1.toml` are shared parts |
 | training | `experiments/train.py` | the training script: flags, loop, validation every few steps, checkpoints |
 | training | `experiments/probes.py` | the small probes that run during training (linear class probe, log-period ridge, shuffle score, hand-feature baseline) |
 | training | `experiments/tracking.py` | wandb logging and step timers |
@@ -263,6 +263,33 @@ A recipe is a TOML file in `experiments/recipes/`. Its keys are the flags of `ex
 - The log has `star_inv`, `star_sig`, `star_z_std`, `star_pool_std` and `star_view_tokens`. A `star_z_std`
   or `star_pool_std` that falls towards 0 means the stars collapse to one point.
 - The code is in `experiments/star.py`. Its SIGReg has another scale than the token-level one: it is multiplied by the number of stars.
+
+### Tied target (`enc_lt1`, `enc_lts1`)
+
+`--target-tied` changes what the token-level loss predicts. It is off by default and needs `--jepa-no-ema`.
+
+- Why. In `enc_le1` the target of a point is the encoder's own output at that point. We measured the
+  result with `experiments/eval/token_spread.py`: `enc_le1` and `enc_ls1` give every point of a star the
+  same 16 numbers, and `enc_le2` gives numbers that vary inside a window but hold no brightness. The
+  prediction loss is then small for free, and the forecast test fails.
+- What. The target of a point is a small network (`model.tied`) on the point's own values: magnitude and
+  error. It reads no time, no band, no other point and no encoder output. So the predictor can only be
+  right when it knows the brightness at that time.
+- SIGReg is on these targets, over all real points of the window. It keeps them from collapsing, so there
+  is no EMA and the targets are not detached. SIGReg is no longer on the encoder tokens.
+- The prediction loss counts only the points that the predicting view did not keep. A kept point's value
+  is in the view's input, so predicting it would be a copy.
+- The views, the predictor, the phase rope, the spectral aux loss and the star-level term are unchanged.
+- `enc_lt1` is `enc_le1` with the tied target and `jepa_proj = 2`. The target reads two numbers, so a
+  2-number Gaussian target can be reached exactly; 16 numbers could not. `enc_lts1` is `enc_lt1` plus the
+  star-level term of `enc_ls1`.
+- The log has `lejepa_tied_std` (spread of the targets, SIGReg wants 1), `lejepa_pred_std`,
+  `lejepa_hidden_share` (share of the view and point pairs that count) and `lejepa_pred_r2`. Watch
+  `lejepa_pred_r2`: it is 1 - prediction error / target variance, so 0 means the predictor gives the mean.
+  `lejepa_z_std` is not logged for these runs.
+- The forecast card needs no change: for a tied model its "target latent" is the target network on the
+  hidden point's own values. `token_spread.py` also reports the target network, as `t`.
+- A checkpoint stores `target_tied` only when it is on. A run from before the flag resumes with it off.
 
 ### Dense, local and thin views, and the CLS as the star vector (`enc_le2`)
 

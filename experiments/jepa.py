@@ -26,6 +26,11 @@ Options of :func:`forward_views` for the ``enc_le2`` recipe: dense global views 
 local views predict (``predict="local"``), thin views that feed only the star-level term (``n_thin``),
 and the CLS output as the star vector (``star_pool="cls"``).
 
+Tied target (``target_tied``, off by default; the ``enc_lt1`` recipe): the target of a point is a small
+network ``tied`` on the point's own value row (magnitude, error) and on nothing else. No encoder output is
+in the target, so "one code per star" cannot make the prediction loss small. SIGReg is on these targets.
+The prediction loss counts only the points that the predicting view did not keep.
+
 The checkpoint has ``kind == "jepa"``; :func:`experiments.checkpoint.load_mae`
 rebuilds it and every loader and probe treats it like ``mae.pt``. By default
 the TARGET encoder is the one used downstream (``use_target``), as in
@@ -94,6 +99,7 @@ class TokenJEPA(nn.Module):
         star_proj=(),
         star_slices: int = 1024,
         star_pool: str = "mean",
+        target_tied: bool = False,
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -142,6 +148,14 @@ class TokenJEPA(nn.Module):
             self.star_sig = SlicedEppsPulley(self.star_slices)
         else:
             self.star_proj = self.star_sig = None
+        # the tied target (no-EMA form only): the target of a point is ``tied`` of the point's own value row
+        # (magnitude, error). It reads no position, no time, no band and no other point. Off (no module, no
+        # state-dict name) by default. Built after everything else, so the weights above start the same.
+        self.target_tied = bool(target_tied)
+        if self.target_tied and not (self.no_ema and self.proj_dim > 0):
+            raise ValueError("target_tied needs the no-EMA form (no_ema=True) and a projection (proj_dim > 0)")
+        self.tied = nn.Sequential(nn.Linear(int(n_channels), proj_hidden), nn.GELU(), nn.Linear(proj_hidden, proj_hidden), nn.GELU(),
+                                  nn.Linear(proj_hidden, self.proj_dim)) if self.target_tied else None  # fmt: skip
 
     # ---- what the loaders, probes and the pretraining script read
     @property
@@ -152,7 +166,8 @@ class TokenJEPA(nn.Module):
                     **({"no_ema": True, "sig_slices": self.sig_slices} if self.no_ema else {}),
                     **({"star_proj": list(self.star_dims), "star_slices": self.star_slices} if self.star_dims else {}),
                     # only when it is not the default, so older code still loads the checkpoints of older recipes
-                    **({"star_pool": self.star_pool} if self.star_pool != "mean" else {}))
+                    **({"star_pool": self.star_pool} if self.star_pool != "mean" else {}),
+                    **({"target_tied": True} if self.target_tied else {}))
 
     @property
     def hparams(self) -> dict:
@@ -249,6 +264,12 @@ class TokenJEPA(nn.Module):
         if len(picked) == 0:
             raise ValueError("--jepa-init copied nothing")
 
+    def tied_target(self, values: torch.Tensor) -> torch.Tensor:
+        """The tied target of every point: ``tied`` of its own value row. ``values [..., n_channels]`` gives
+        ``[..., proj_dim]``. Float32, also under bf16 autocast."""
+        with torch.autocast(values.device.type, enabled=False):
+            return self.tied(values.float()).float()
+
     def _decode(self, x_enc, v_pos, v_pad, q_pos, q_pad, f=None):
         """The predictor: encoder outputs (CLS included) plus a mask token at each query position, with the
         phase at frequency ``f`` as one more rotary axis when the phase rope is on. Returns the query outputs."""
@@ -296,18 +317,22 @@ class TokenJEPA(nn.Module):
             return t[m].reshape(b, -1, *t.shape[2:])
 
         # the targets: the EMA encoder's token latents of the whole window at the hidden positions
+        # (tied target: the tied network on the hidden points' own values; no encoder output)
         with torch.no_grad():
-            tg = self.context if self.no_ema else self.target
-            xf = tg.embed(values, positions)
-            xf, pf, pdf = tg.add_cls(xf, positions, pad_mask)
-            xf = tg.run_transformer(xf, pf, pdf, values)
-            toks = xf[:, 1:] if tg.use_cls else xf
-            target = split(toks.float(), mask)
-            ptg = self.proj if self.no_ema else self.proj_target
-            if ptg is not None:
-                target = ptg(target)
-            if not self.no_ema:
-                target = F.layer_norm(target, (target.shape[-1],))
+            if self.target_tied:
+                target = self.tied_target(split(values, mask))
+            else:
+                tg = self.context if self.no_ema else self.target
+                xf = tg.embed(values, positions)
+                xf, pf, pdf = tg.add_cls(xf, positions, pad_mask)
+                xf = tg.run_transformer(xf, pf, pdf, values)
+                toks = xf[:, 1:] if tg.use_cls else xf
+                target = split(toks.float(), mask)
+                ptg = self.proj if self.no_ema else self.proj_target
+                if ptg is not None:
+                    target = ptg(target)
+                if not self.no_ema:
+                    target = F.layer_norm(target, (target.shape[-1],))
         if target.shape[1] == 0:
             raise ValueError("mask selects no tokens; nothing to predict")
         m_pos, m_pad = split(pos_t, mask).transpose(1, 2), split(pad_mask, mask)
@@ -366,7 +391,19 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
       the global views only give the targets. The prediction loss is a mean over the views that predict.
     - ``n_thin``, ``keep_thin``: thin views (:func:`experiments.views.make_views`). The encoder encodes them, and
       they add rows to the star-level term. They are not targets, the predictor never sees them, and their
-      tokens are not in the token SIGReg. They need the star-level head."""
+      tokens are not in the token SIGReg. They need the star-level head.
+
+    With ``model.target_tied`` (off by default) the targets and the loss change:
+
+    - The target of a point is ``model.tied`` of the point's own value row. No encoder output is in it, and
+      it is not detached.
+    - The query points are the same: the points in at least one global view.
+    - The prediction loss is the mean squared error over the (view, query point) pairs where the predicting
+      view did NOT keep the point. A kept point's value is in the view's input, so predicting it is a copy.
+      Zero when there is no such pair.
+    - SIGReg is on the tied targets of the real points of the window. Not on encoder tokens or predictions.
+    - ``stats`` has ``tied_std``, ``pred_std``, ``hidden_share`` (share of the pairs that count) and
+      ``pred_r2`` (1 - prediction error / target variance on the counted pairs; 0 = predicts the mean)."""
     enc = model.context
     b, n = pad.shape
     if predict not in ("all", "local"):
@@ -410,19 +447,26 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         return dict(hit2=float((rel < 0.02).float().mean()), hit10=float((rel < 0.1).float().mean()))
     tok_g = xg[:, 1:] if enc.use_cls else xg
     tok_l = xl[:, 1:] if enc.use_cls else xl
-    zg = model.proj(tok_g.float()).float()  # [G b, kg, D]; float32 under autocast too
-    zl = model.proj(tok_l.float()).float()
-    D = zg.shape[-1]
-    # targets in the window layout: the mean of the global views' projected latents
-    zsum = zg.new_zeros(b, n, D)
-    cnt = zg.new_zeros(b, n)
-    for g in range(n_glob):
-        rows = slice(g * b, (g + 1) * b)
-        w = (~vpg[rows]).float()
-        zsum.scatter_add_(1, og[rows][..., None].expand(-1, -1, D), zg[rows] * w[..., None])
-        cnt.scatter_add_(1, og[rows], w)
-    has_t = cnt > 0
-    T = zsum / cnt.clamp(min=1)[..., None]
+    tied = model.target_tied
+    if tied:
+        # targets in the window layout: the tied network on every point's own values
+        T = model.tied_target(values)  # [b, n, D]
+        D = T.shape[-1]
+        has_t = keeps[:n_glob].any(0)  # the points in at least one global view, as without the option
+    else:
+        zg = model.proj(tok_g.float()).float()  # [G b, kg, D]; float32 under autocast too
+        zl = model.proj(tok_l.float()).float()
+        D = zg.shape[-1]
+        # targets in the window layout: the mean of the global views' projected latents
+        zsum = zg.new_zeros(b, n, D)
+        cnt = zg.new_zeros(b, n)
+        for g in range(n_glob):
+            rows = slice(g * b, (g + 1) * b)
+            w = (~vpg[rows]).float()
+            zsum.scatter_add_(1, og[rows][..., None].expand(-1, -1, D), zg[rows] * w[..., None])
+            cnt.scatter_add_(1, og[rows], w)
+        has_t = cnt > 0
+        T = zsum / cnt.clamp(min=1)[..., None]
     qo, qpad = pack(has_t)
     q_pos = positions.gather(2, qo[:, None].expand(-1, positions.shape[1], -1))
     Tq = T.gather(1, qo[..., None].expand(-1, -1, D))
@@ -435,12 +479,26 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         preds.append(model.proj(enc.head(hid).float()).float())
     pred = torch.cat(preds).view(n_pred, b, -1, D)
     w = (~qpad).float()
-    l_pred = (((pred - Tq[None]) ** 2).mean(-1) * w[None]).sum() / (w.sum() * n_pred).clamp(min=1)
-    z_all = torch.cat([zg[~vpg], zl[~vpl]])
-    l_sig = sigreg(z_all.float(), num_slices=model.sig_slices, max_n=sig_max_n)
+    if tied:
+        # a (view, query point) pair counts when the predicting view did not keep the point
+        kept = keeps[n_glob if predict == "local" else 0:V].gather(2, qo[None].expand(n_pred, -1, -1))
+        count = ((~qpad)[None] & ~kept).float()  # [n_pred, b, k]
+        z_all = T[~pad]
+        with torch.autocast(pred.device.type, enabled=False):
+            l_pred = (((pred - Tq[None]) ** 2).mean(-1) * count).sum() / count.sum().clamp(min=1)
+            l_sig = sigreg(z_all, num_slices=model.sig_slices, max_n=sig_max_n)
+    else:
+        l_pred = (((pred - Tq[None]) ** 2).mean(-1) * w[None]).sum() / (w.sum() * n_pred).clamp(min=1)
+        z_all = torch.cat([zg[~vpg], zl[~vpl]])
+        l_sig = sigreg(z_all.float(), num_slices=model.sig_slices, max_n=sig_max_n)
     with torch.no_grad():
         stats = dict(view_tokens_global=float((~vpg).sum(1).float().mean()), view_tokens_local=float((~vpl).sum(1).float().mean()), target_share=float(has_t.sum() / (~pad).sum()),
-                     z_std=float(z_all.std(0).mean()), pred_std=float(pred[:, w > 0].std(1).mean()))
+                     **({} if tied else {"z_std": float(z_all.std(0).mean())}), pred_std=float(pred[:, w > 0].std(1).mean()))
+        if tied:
+            t_cnt = Tq[None].expand(n_pred, -1, -1, -1)[count > 0]  # the targets of the counted pairs
+            var = float(t_cnt.var(0).mean()) if t_cnt.shape[0] > 1 else 0.0
+            stats.update(tied_std=float(z_all.std(0).mean()), hidden_share=float(count.sum() / (w.sum() * n_pred).clamp(min=1)),
+                         pred_r2=1.0 - float(l_pred) / var if var > 0 else 0.0)
         stats.update({f"period_{k}_global": v for k, v in hits(f_g).items()})
         stats.update({f"period_{k}_local": v for k, v in hits(f_l).items()})
     star = None
