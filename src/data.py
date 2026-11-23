@@ -315,6 +315,8 @@ PC_BANDS = (
     "BP_Gaia",
     "RP_Gaia",
 )
+#: Survey names of PC_matches: the part of a band name after the last ``_``.
+PC_SURVEYS = tuple(dict.fromkeys(b.rsplit("_", 1)[-1] for b in PC_BANDS))
 #: Variability superclasses of PC_matches (``superclass_str``), label order.
 PC_SUPERCLASSES = ("CEP", "DSCT", "ECL", "ELL", "LPV", "PCEB", "ROT", "RR")
 
@@ -345,6 +347,7 @@ def load_pc(
     max_rows: int | None = None,
     min_points: int = 1,
     clean_only: bool = True,
+    surveys: Sequence[str] | None = None,
 ) -> list[Record]:
     """Load one PC_matches sub-dataset (``/projects/bfrf/data/PC_matches/<name>``).
 
@@ -378,10 +381,18 @@ def load_pc(
         max_rows: Keep only the first rows.
         min_points: Fewest clean points a record must keep.
         clean_only: Apply the per-point quality flags.
+        surveys: Keep only the bands of these surveys (``"ZTF"``, ``"ATLAS"``,
+            ``"ASASSN"``: the band name ends with ``_<survey>``). ``None`` =
+            every band of ``bands``. Band ids stay the positions in ``bands``,
+            so the band table of a model does not change. A star with no
+            points left is dropped. Do not pass a shorter ``bands`` list to
+            pick a survey: that would number the bands again from 0.
 
     Returns:
         Records with ``label = classes.index(row[label_field])``, ``period``
-        and ``meta = dict(id, class_str, superclass_str, t0, source)``.
+        and ``meta = dict(id, class_str, superclass_str, t0, source, surveys)``.
+        ``id`` is the star's ``gaia_dr3_source_id`` and ``surveys`` is the
+        tuple given here (``None`` when not set).
     """
     try:
         import datasets
@@ -410,9 +421,15 @@ def load_pc(
     ids = ds["gaia_dr3_source_id"] if "gaia_dr3_source_id" in ds.column_names else None
 
     lc = ds.data.column("lightcurve").combine_chunks()  # StructArray
+    bands = tuple(bands)
     present = [b for b in bands if b in lc.type.names]
+    if surveys is not None:
+        surveys = tuple(surveys)
+        if not surveys:
+            raise ValueError("surveys is empty; give None for every band")
+        present = [b for b in present if b.rsplit("_", 1)[-1] in surveys]
     if not present:
-        raise ValueError(f"none of {tuple(bands)} in {lc.type.names}")
+        raise ValueError(f"none of {bands} (surveys {surveys}) in {lc.type.names}")
     per_band = []
     for b in present:
         band = lc.field(b)
@@ -461,6 +478,7 @@ def load_pc(
             superclass_str=super_str[i],
             t0=t0,
             source=str(source),
+            surveys=surveys,
         )
         records.append(
             Record(

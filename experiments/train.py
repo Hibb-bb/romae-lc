@@ -68,7 +68,7 @@ from experiments.backbone import (
     rope_layouts,
 )
 from experiments.checkpoint import FrameEncoder, PooledEncoder, jepa_state, mae_state, save_atomic
-from experiments.data import add_data_args, load_data, subset
+from experiments.data import add_data_args, load_data, subset, survey_list
 from experiments.jepa import TokenJEPA, forward_views
 from experiments.masks import MASK_MODES, forecast_tail_mask, make_mask, phase_band_mask
 from experiments.probes import baseline_probe, describe_probe, probe, shuffle_score
@@ -299,7 +299,15 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
         for k, v in {**VIEW_OPTION_DEFAULTS, **TARGET_OPTION_DEFAULTS}.items():  # a run from before these options: they stay off
             if k not in ckpt["args"]:
                 setattr(args, k, v)
+        if "surveys" not in ckpt["args"]:  # a run from before --surveys, or one that did not set it: every band
+            args.surveys = None
         print(f"resuming {last} at step {ckpt['step']}")
+    # --surveys is kept in args.json and in the checkpoint only when it is set
+    args.surveys = survey_list(getattr(args, "surveys", None))
+    if args.surveys is None:
+        del args.surveys
+    else:
+        args.surveys = list(args.surveys)
     return args, ckpt, parser.error
 
 

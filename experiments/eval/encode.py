@@ -28,20 +28,33 @@ The file is one dict:
 - ``n_tokens`` int16 ``[N]``: real points in the window before the cap;
 - ``splits``: ``{split: [offset, count]}``, the rows of every split;
 - ``objects``: ``{split: dict(label int64, period float32, superclass
-  [str], index int64)}``, one entry per encoded object in cache order;
+  [str], index int64, fine [str], gaia_id [str or None])}``, one entry per
+  encoded object in cache order. ``fine`` is the class name and ``gaia_id``
+  the star's Gaia DR3 id; a cache from before 2026-11-23 has neither;
 - ``ptr``: ``{split: int64 [n_objects + 1]}``, CSR offsets into the
   **global** rows: object ``i`` of a split owns rows ``ptr[i]:ptr[i + 1]``,
   and ``ptr[0]`` is the split's offset;
 - ``meta``: ``ckpt``, ``encoder_kind``, ``dim``, ``stride``, ``window``,
   ``min_tokens`` (the checkpoint's; a window with fewer real points does
   not count as valid downstream), ``cap``, ``frames`` (the FrameConfig),
-  ``created`` (encoder step and the arguments of this run).
+  ``created`` (encoder step and the arguments of this run), and in a
+  cache made after 2026-11-23 also ``data`` (the data root), ``surveys``
+  (the survey names, or None for every band) and ``classes`` (the class
+  names that ``label`` indexes).
 
 A ``latents.json`` next to it repeats the meta with the counts.
+
+``--surveys ZTF`` (or ATLAS, ASASSN) encodes only the points of that survey.
+The script prints, per split, how many stars have at least one valid window
+(a window with the checkpoint's ``min_tokens`` points or more). Watch this
+number for a sparse survey such as ATLAS.
 
     python -m experiments.eval.encode --ckpt experiments/runs/enc_j1/mae.pt
     python -m experiments.eval.encode --ckpt experiments/runs/enc_j1/mae.pt \\
         --out experiments/runs/enc_j1/latents_test.pt --splits test
+    python -m experiments.eval.encode --ckpt experiments/runs/enc_j1/mae.pt \\
+        --data /projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2 --surveys ATLAS \\
+        --out experiments/runs/enc_j1/latents_min2_ATLAS.pt
 """
 
 from __future__ import annotations
@@ -56,7 +69,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from experiments.checkpoint import load_encoder
-from experiments.data import data_args_from, load_data, superclass
+from experiments.data import data_args_from, fine_class, load_data, superclass, survey_list
 from experiments.utils import add_device_arg, dump_json, get_device
 from experiments.windows import WindowDataset, make_collate
 
@@ -90,6 +103,12 @@ def main(argv=None):
     )
     p.add_argument("--splits", nargs="+", default=["train", "validation"])
     p.add_argument("--data", default=None, help="override the checkpoint's data")
+    p.add_argument(
+        "--surveys",
+        nargs="+",
+        default=None,
+        help="keep only the bands of these surveys (ZTF, ATLAS, ASASSN); 'all' = every band; default: the checkpoint's",
+    )
     p.add_argument("--max-rows", type=int, default=None)
     p.add_argument("--max-objects", type=int, default=None, help="cap per split")
     p.add_argument("--batch-size", type=int, default=512, help="windows per batch")
@@ -121,8 +140,9 @@ def main(argv=None):
     # Only the data source may be overridden: --seed is the cap / subset seed
     # and must not re-simulate or re-split the checkpoint's data.
     data_ns = data_args_from(
-        meta.args, argparse.Namespace(data=args.data, max_rows=args.max_rows)
+        meta.args, argparse.Namespace(data=args.data, max_rows=args.max_rows, surveys=args.surveys)
     )
+    surveys = survey_list(data_ns.surveys)
     seed = args.seed if args.seed is not None else int(data_ns.seed or 0)
     data = load_data(data_ns, splits=tuple(args.splits))
     splits = []
@@ -184,9 +204,18 @@ def main(argv=None):
             ),
             superclass=[superclass(r) for r in records],
             index=torch.tensor(idx, dtype=torch.int64),
+            fine=[fine_class(r) for r in records],
+            gaia_id=[None if r.meta.get("id") is None else str(r.meta["id"]) for r in records],
         )
         assert (cols["split"][off[0] : off[-1]] == s).all()
     valid = int((cols["n_tokens"] >= cfg.min_tokens).sum())
+    # stars with at least one valid window, per split
+    ok = (cols["n_tokens"] >= cfg.min_tokens).numpy()
+    stars_valid = {}
+    for s, (split, records, _) in enumerate(splits):
+        off = ds.offsets[s]
+        csum = np.concatenate([[0], np.cumsum(ok[off[0] : off[-1]])])
+        stars_valid[split] = int((csum[off[1:] - off[0]] > csum[off[:-1] - off[0]]).sum())
     info = dict(
         ckpt=str(args.ckpt),
         encoder_kind=enc.kind,
@@ -197,6 +226,9 @@ def main(argv=None):
         cap=int(cap),
         frames=asdict(cfg),
         created=dict(encoder_step=meta.step, args=vars(args), seed=seed),
+        data=str(data_ns.data),
+        surveys=None if surveys is None else list(surveys),
+        classes=list(data.classes),
     )
     state = dict(
         z=z,
@@ -215,6 +247,7 @@ def main(argv=None):
         windows={s: b[1] for s, b in bounds.items()},
         windows_total=n,
         windows_valid=valid,
+        stars_valid=stars_valid,
         gb=out.stat().st_size / 2**30,
         seconds=time.time() - t_start,
     )
@@ -225,6 +258,13 @@ def main(argv=None):
         f"{counts['gb']:.2f} GB, "
         f"{counts['seconds']:.0f}s"
     )
+    name = "every band" if surveys is None else "+".join(surveys)
+    for split, n_ok in stars_valid.items():
+        n_all = counts["objects"][split]
+        print(
+            f"  {split} ({name}): {n_ok} of {n_all} stars have at least one window "
+            f"of {cfg.window:g} d with >= {cfg.min_tokens} points ({n_all - n_ok} have none)"
+        )
 
 
 if __name__ == "__main__":

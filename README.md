@@ -135,6 +135,8 @@ The order follows the data: records, windows, masks, model, training, checkpoint
 | evaluation | `experiments/eval/test_card.py` | runs the four cards for one run and writes one JSON file |
 | evaluation | `experiments/eval/summary.py` | one table over the JSON files of many runs |
 | evaluation | `experiments/eval/classify_rf.py` | the random-forest reference for the class task |
+| evaluation | `experiments/eval/card_xsurvey.py` | the cross-survey card: fit a probe on one survey, score it on another; retrieval and the survey probe |
+| evaluation | `experiments/eval/rf_xsurvey.py` | cross-survey baseline 0: hand-made features and a random forest, no encoder |
 | evaluation | `experiments/eval/card_demo.py` | forecast example plots (figures only, no score) |
 | evaluation | `experiments/eval/common_eval.py` | helpers the cards share (no command line) |
 | evaluation | `experiments/eval/style.py` | plot colours |
@@ -148,6 +150,7 @@ The order follows the data: records, windows, masks, model, training, checkpoint
 |---|---|
 | `experiments/jobs/train.sh` | Slurm job: trains one recipe, in several linked jobs if needed, then runs the test card |
 | `experiments/jobs/test_card.sh` | Slurm job: the test card of one or more runs |
+| `experiments/jobs/xsurvey.sh` | Slurm job: the cross-survey evaluation of one or more runs. See [Cross-survey evaluation](#cross-survey-evaluation) |
 | `experiments/jobs/demo.sh` | Slurm job: the forecast example plots |
 | `experiments/jobs/after_done.sh` | waits for a file, then submits a job |
 | `experiments/jobs/in_session.sh` | runs a command inside a running Slurm session named `debug` |
@@ -397,6 +400,103 @@ python -m experiments.eval.summary --dir /tmp/toy_le1/results/test_card
 
 Each card also runs alone, for example `python -m experiments.eval.card_forecast --help`.
 The forecast example plots: `sbatch experiments/jobs/demo.sh enc_o3_fcph_pband`.
+
+### Cross-survey evaluation
+
+The question: does an encoder that learned from one survey work on another survey?
+The plan is to train on ZTF and ASAS-SN and to test on ATLAS. This section is the evaluation only.
+
+**The dataset.** `/projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2` has one row per star that at least
+two of the three surveys saw: 41,340 train, 5,204 validation and 5,133 test stars. Each row holds seven
+bands: `g_ZTF`, `r_ZTF`, `i_ZTF`, `c_ATLAS`, `o_ATLAS`, `g_ASASSN`, `V_ASASSN`. A band the star lacks is empty.
+Every row has the star's Gaia id.
+
+**`--surveys`.** A data flag of `experiments.train` and `experiments.eval.encode`.
+
+- `--surveys ZTF` keeps only the points of the ZTF bands. The names are `ZTF`, `ATLAS` and `ASASSN`; give
+  one or more.
+- Not set, or `--surveys all`: every band of the dataset, as before.
+- Band numbers do not change. `c_ATLAS` is band 3 with or without the flag, so the band table of a model
+  and old checkpoints stay valid.
+- A star with fewer than `--min-points` points left is dropped.
+- A checkpoint stores `surveys` only when the run set it. An old checkpoint means "not set".
+- Every record keeps the Gaia id (`record.meta["id"]`) and the survey list (`record.meta["surveys"]`).
+
+**Caches per survey.** `encode --surveys ATLAS --data .../ZTF-ATLAS-ASASSN-min2` encodes the ATLAS points
+only. A cache now also stores each star's Gaia id and class name, and the data root and the surveys in
+its meta. Old caches still load in the old scripts; the cross-survey card needs new ones.
+`encode` prints how many stars of each split have at least one valid window (a window with the
+checkpoint's `min_tokens` points or more). Read this line for ATLAS: it has a few hundred points per star, far fewer than ZTF,
+and the ZTF encoders use 250-day windows. A star with no valid window is not scored.
+
+**The card.** `experiments/eval/card_xsurvey.py` reads caches only. It needs no GPU.
+
+```bash
+R=experiments/runs/enc_le1
+python -m experiments.eval.card_xsurvey --fit $R/latents_min2_ZTF.pt $R/latents_min2_ASASSN.pt \
+    --score $R/latents_min2_ATLAS_test.pt --pair-cache $R/latents_min2_ZTF_test.pt \
+    --score-fit $R/latents_min2_ATLAS.pt --epochs 40
+```
+
+- `--fit`: one or more caches with train and validation. Two surveys give one row per star and survey.
+- `--score`: the cache with the test stars. They are only scored (the rule of section 2).
+- `--pair-cache`: a test cache of another survey, for retrieval and the survey probe.
+- `--score-fit`, `--pair-fit`: the train caches of the score survey and of the pair survey, for the survey
+  probe. The card finds them on its own when they are among the `--fit` caches.
+- `--test-ids-from`: test caches of other surveys. Only the test stars that all of them have are scored,
+  so two surveys can be compared on the same stars.
+- Stars are matched by Gaia id. A fit star that is also a test star is dropped.
+- Labels are compared by class name, never by number. The classes scored are the ones that the fit train
+  stars and the test stars both have, without the three anomaly classes. Other stars are dropped.
+  The printed lines and `n` in the JSON say how many stars each step drops.
+- The result is `experiments/results/xsurvey/RUN_FIT_to_SCORE.json`.
+
+What the numbers mean (all on test stars):
+
+| key | what it is |
+|---|---|
+| `class` `macro_f1`, `acc` | fine-class macro F1 and accuracy of the "mean" star probe of the class card. Fitted on the fit caches' train stars, epoch picked on their validation stars. Mean and std of 3 seeds |
+| `logp` `r2`, `rec10` | the log-period probe: R2, and the share of stars whose period is right within 10 % |
+| `retrieval` `top1`, `top5`, `median_rank` | each test star's vector in one survey is compared with all test star vectors of the other survey (cosine similarity). `top1` is the share of stars whose own vector comes first. Both directions. `n` is the number of stars in both caches, and `chance_top1` is 1 / n. `raw` uses the vectors as they are; `standardised` first removes the mean and the scatter of the fit train stars |
+| `survey_probe` `balanced_accuracy` | a logistic regression tells the two surveys apart from the star vector. Fitted on train stars, scored on test stars, the same stars in both surveys. 0.5 = the surveys cannot be told apart, 1.0 = fully apart |
+
+The star vector is the mean of the encoder's window vectors of the star.
+
+**Baseline 0.** `experiments/eval/rf_xsurvey.py` uses hand-made features and a random forest, with no encoder.
+It reads the records, one survey at a time, and follows the protocol of `classify_rf` (grid search on train
+with validation held out, then train + validation, three seeds, test once). The 34 features do not name a
+band, so a forest fitted on ZTF can read ATLAS: 4 numbers of the whole record, 10 statistics of all points
+together, and the same 10 of the two bands with the most points. It also reports a log-period forest (`logp`).
+
+```bash
+python -m experiments.eval.rf_xsurvey --fit-surveys ZTF --score-survey ZTF
+python -m experiments.eval.rf_xsurvey --fit-surveys ZTF ASASSN --score-survey ATLAS
+```
+
+**The job.**
+
+```bash
+sbatch experiments/jobs/xsurvey.sh enc_le1 enc_ls1                       # caches and cards for each run
+sbatch --export=ALL,HAND=1 experiments/jobs/xsurvey.sh                   # baseline 0 only
+sbatch --export=ALL,MAX_ROWS=300,HAND=1 experiments/jobs/xsurvey.sh enc_le1    # a quick smoke run
+```
+
+- For each run it writes `latents_min2_ZTF.pt`, `latents_min2_ASASSN.pt`, `latents_min2_ATLAS.pt` (train +
+  validation) and the three `..._test.pt` caches into the run folder. A cache that exists is not made again.
+- Then it runs the card for: fit ZTF -> score ZTF, ASASSN, ATLAS; fit ASASSN -> score ASASSN; fit ATLAS ->
+  score ATLAS; fit ZTF + ASASSN -> score ATLAS. The pairs for retrieval and the survey probe are ZTF with
+  ATLAS, ZTF with ASASSN and ASASSN with ATLAS.
+- `HAND=1` adds baseline 0 for ZTF, ASASSN and ATLAS on their own, and for ZTF + ASASSN -> ATLAS. The
+  results go to `experiments/results/xsurvey_hand/`.
+- `MAX_ROWS=N` reads only the first N rows of each split. Caches and results then carry `_rowsN` in their
+  names, so they never mix with the full ones.
+
+Limits to keep in mind:
+
+- The test vector is the encoder output. A shared-space vector for ATLAS (from the predictor) is not built yet.
+- The runs so far were trained on ZTFxPC. Their token scaling (the error channel) was measured on ZTF.
+- The test sets differ from survey to survey, because a star needs points and a valid window in the survey.
+  Use `--test-ids-from` for a comparison on the same stars.
 
 ### Tests and the golden check
 

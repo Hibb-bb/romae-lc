@@ -34,7 +34,7 @@ It does not import `experiments/` (`tests/test_layering.py` checks this). `docs/
 
 | file | lines | main names |
 |---|---|---|
-| `data.py` | 685 | `Record`, `simulate`, `load_pc`, `load_phoebe`, `normalize`, `ViewConfig`, `LightCurveDataset`, `collate`, `PC_BANDS`, `CLASSES` |
+| `data.py` | 703 | `Record`, `simulate`, `load_pc`, `load_phoebe`, `normalize`, `ViewConfig`, `LightCurveDataset`, `collate`, `PC_BANDS`, `PC_SURVEYS`, `CLASSES` |
 | `frames.py` | 385 | `FrameConfig`, `sample_frames`, `frame_grid`, `FrameDataset`, `collate_frames` |
 | `tokenize.py` | 206 | `tokenize`, `Tokens`, `wavelengths_for` |
 | `rope.py` | 538 | `AxialRope`, `SimplexRope`, `BlockRope`, `layout`, `ladder_rows`, `resample_ladder` |
@@ -47,7 +47,7 @@ It does not import `experiments/` (`tests/test_layering.py` checks this). `docs/
 
 | file | lines | main names |
 |---|---|---|
-| `data.py` | 152 | `load_data`, `Data`, `add_data_args`, `data_args_from`, `subset`, `class_vocabulary`, `superclass`, `fine_class`, `ANOMALY_CLASSES`, `DATA_ROOT` |
+| `data.py` | 184 | `load_data`, `Data`, `add_data_args`, `data_args_from`, `survey_list`, `subset`, `class_vocabulary`, `superclass`, `fine_class`, `ANOMALY_CLASSES`, `DATA_ROOT`, `MIN2_ROOT` |
 | `windows.py` | 314 | `TokenSpec`, `err_stats`, `err_channel`, `add_frame_args`, `frame_config`, `frame_loader`, `fuse_frames`, `collate_err_frames`, `grid_starts`, `object_windows`, `WindowDataset`, `make_collate` |
 | `masks.py` | 200 | `MASK_MODES`, `block_mask`, `make_mask`, `phase_band_mask`, `forecast_tail_mask`, `longest_gap` |
 | `views.py` | 65 | `make_views`, `pack`, `take` |
@@ -90,13 +90,15 @@ One dict. `kind` (`"jepa"` or absent for a plain masked autoencoder), `state_dic
 | file | lines | main names | command line |
 |---|---|---|---|
 | `common_eval.py` | 122 | `eval_device`, `run_name`, `window_dataset`, `window_loader`, `spectral_layers`, `fourier_forecast`, `zstats`, `period_hits`, `star_tables`, `write_json`, `git_commit` | no |
-| `encode.py` | 231 | `main` | yes |
+| `encode.py` | 271 | `main` | yes |
 | `card_class.py` | 218 | `StarProbe`, `star_probe`, `probe_inputs`, `batches`, `scores`, `run` | yes |
 | `card_period.py` | 133 | `logp_probe`, `peak_stars`, `peak_periods`, `peak_hits` | yes |
 | `card_phase.py` | 247 | `Stars`, `pick_stars`, `pick_windows`, `embed`, `probes`, `run` | yes |
 | `card_forecast.py` | 337 | `Mode`, `TEST_CARD`, `CARD_MODES`, `gap_mask`, `phase_gap_mask`, `collect`, `score`, `pick_stars`, `run` | yes |
 | `card_demo.py` | 148 | `main` | yes |
-| `classify_rf.py` | 189 | `run`, `plot_confusion`, `PARAM_GRID` | yes |
+| `classify_rf.py` | 204 | `run`, `fit_and_score`, `seed_list`, `plot_confusion`, `PARAM_GRID` | yes |
+| `card_xsurvey.py` | 360 | `load_cache`, `star_table`, `class_list`, `match`, `retrieval`, `survey_probe`, `run` | yes |
+| `rf_xsurvey.py` | 193 | `slot_features`, `table`, `run` | yes |
 | `test_card.py` | 147 | `CARDS`, `RF_PARAMS`, `make_latents`, `main` | yes |
 | `summary.py` | 133 | `headline`, `rows`, `table`, `COLUMNS`, `LEGEND` | yes |
 | `style.py` | 29 | `tidy`, `save`, the colours | no |
@@ -137,6 +139,7 @@ Who uses them: `common_eval.star_tables` uses `period_probe.object_table`. `card
 | `experiments/tests/test_cache_latents.py` | `experiments.eval.encode` |
 | `experiments/tests/test_eval.py` | the shared evaluation helpers, the forecast modes, the summary table |
 | `experiments/tests/test_classify_rf.py` | the random-forest script |
+| `experiments/tests/test_xsurvey.py` | `--surveys`, the caches per survey, the cross-survey card, the hand-feature baseline |
 | `experiments/tests/test_period_probe.py`, `test_phase_probe.py` | the two extra probes |
 | `experiments/tests/test_paths.py` | `resolve_old_path`: old `project/` paths still work |
 | `tests/test_*.py` | the library: data, frames, tokens, rope, transformer, spectral layer, model, analysis |

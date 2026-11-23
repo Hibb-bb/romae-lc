@@ -17,10 +17,12 @@ from typing import Sequence
 
 import numpy as np
 
-from src import CLASSES, DEFAULT_SURVEYS, PC_BANDS, Record, load_pc, normalize, simulate, wavelengths_for
+from src import CLASSES, DEFAULT_SURVEYS, PC_BANDS, PC_SURVEYS, Record, load_pc, normalize, simulate, wavelengths_for
 
 
 DATA_ROOT = "/projects/bfrf/data/PC_matches/ZTFxPC"
+#: One row per star seen by at least two of ZTF, ATLAS and ASAS-SN (the cross-survey evaluation).
+MIN2_ROOT = "/projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2"
 
 
 LABEL_FIELD = "class_str"
@@ -51,6 +53,14 @@ def add_data_args(parser: argparse.ArgumentParser) -> None:
         nargs="*",
         default=None,
         help="keep only these class_str labels (default: every class)",
+    )
+    g.add_argument(
+        "--surveys",
+        nargs="+",
+        default=None,
+        metavar="SURVEY",
+        help="keep only the bands of these surveys (ZTF, ATLAS, ASASSN); 'all' or not set = every band of the dataset. "
+        "Band ids do not change. A star with too few points left is dropped",
     )
     g.add_argument("--max-rows", type=int, default=None, help="cap rows per split")
     g.add_argument("--min-points", type=int, default=8, help="drop shorter records")
@@ -93,9 +103,26 @@ def fine_class(record: Record) -> str:
 ANOMALY_CLASSES = ("RRab-Blazhko", "RRc-Blazhko", "EW/EB-OC")
 
 
+def survey_list(value) -> tuple[str, ...] | None:
+    """The ``--surveys`` value as a tuple of survey names in the order of ``PC_SURVEYS``.
+    None, an empty list and ``all`` mean "not set" (every band) and give None."""
+    if value is None or isinstance(value, str) and value == "all":
+        return None
+    names = [value] if isinstance(value, str) else [str(v) for v in value]
+    if not names or names == ["all"]:
+        return None
+    bad = sorted(set(names) - set(PC_SURVEYS))
+    if bad:
+        raise ValueError(f"unknown surveys {bad}; known: {', '.join(PC_SURVEYS)}")
+    return tuple(s for s in PC_SURVEYS if s in names)
+
+
 def load_data(args, splits: Sequence[str] = ("train", "validation")) -> Data:
     """Load and standardise the requested splits (see :class:`Data`)."""
+    surveys = survey_list(getattr(args, "surveys", None))
     if args.data == "sim":
+        if surveys:
+            raise ValueError("--surveys does not work with --data sim")
         records = simulate(args.n_sim, seed=args.seed)
         for r in records:
             r.meta["class_str"] = r.meta["superclass_str"] = CLASSES[r.label]
@@ -123,6 +150,7 @@ def load_data(args, splits: Sequence[str] = ("train", "validation")) -> Data:
             classes=classes,
             max_rows=args.max_rows,
             min_points=args.min_points,
+            surveys=surveys,
         )
         if keep:
             recs = [r for r in recs if classes[r.label] in keep]
@@ -130,12 +158,16 @@ def load_data(args, splits: Sequence[str] = ("train", "validation")) -> Data:
     return Data(out, classes, wavelengths_for(PC_BANDS))
 
 
-DATA_KEYS = ("data", "classes", "max_rows", "min_points", "n_sim", "seed", "norm_days")
+DATA_KEYS = ("data", "classes", "max_rows", "min_points", "n_sim", "seed", "norm_days", "surveys")
 
 
 def data_args_from(saved: dict, overrides=None) -> argparse.Namespace:
     """The data arguments a checkpoint was trained with, with any non-None
-    attribute of ``overrides`` (a Namespace) taking precedence."""
+    attribute of ``overrides`` (a Namespace) taking precedence.
+
+    ``surveys`` is in a checkpoint only when the run set it. A checkpoint
+    without it gives None, which means every band. To override a saved
+    survey list with "every band", pass ``surveys=["all"]``."""
     ns = argparse.Namespace(**{k: saved.get(k) for k in DATA_KEYS})
     for k in DATA_KEYS:
         v = getattr(overrides, k, None) if overrides is not None else None
