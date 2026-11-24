@@ -187,6 +187,21 @@ example (`python -m period.check_gpu`) and falls back to the CPU, per tool, with
   - `strict@k`: a candidate is within the tolerance of the true period;
   - `ratio@k`: also right when a candidate is the true period times one of the ratios;
   - `day@k`: also right when a candidate is a one-day alias.
+- `chance_recall(p_true, classes, p_min, p_max)`: the **chance level** of the same numbers. Each
+  star gets k random periods, even in log period over the searched range, scored by the same
+  rules. `score` prints it as the row `(random)` at the end of every recall block.
+  **Read `ratio@k` and `day@k` against this row.** They accept many periods (6 ratios and 8
+  one-day aliases, each with its own tolerance band), so at a loose tolerance random guesses
+  score high. For 5,000 true periods between 0.1 and 300 d and 10 random candidates between
+  0.02 and 500 d:
+
+  | tolerance | strict@10 | ratio@1 | ratio@10 | day@1 | day@10 |
+  |---|---|---|---|---|---|
+  | 10 %  | 0.18 | 0.14 | 0.77 | 0.19 | 0.87 |
+  | 1 %   | 0.02 | 0.01 | 0.13 | 0.02 | 0.20 |
+  | 0.1 % | 0.002 | 0.002 | 0.01 | 0.003 | 0.03 |
+
+  So `ratio@10 = 1.00` at 10 % says almost nothing. Use 1 % or 0.1 %, or small k, for claims.
 - `pdm_theta(t, y, period, n_bins=10)`: the PDM statistic of Stellingwerf (1978) for one band:
   the pooled variance inside the phase bins over the variance of all points. Near 1 at a wrong
   period, well below 1 at the right one; lower is tighter. Bins have equal width. A bin that is
@@ -271,7 +286,8 @@ period/.venv/bin/python -m period.score period/results/try.parquet
 `--fresh`. The run prints the hours that are left at the current rate. The default root is the three-survey data
 `/projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2`.
 
-`score` takes one or more files and prints: recall at k per method (one block per tolerance), the
+`score` takes one or more files and prints: recall at k per method (one block per tolerance, each
+with the chance row `(random)`), the
 same per class, how the first candidate relates to the true period, the timing (median and
 mean seconds per star, stars per second), and the grid limit. `--fold` adds the fold table (it reads the light
 curves again). `--out FILE.json` writes all tables.

@@ -189,3 +189,32 @@ def test_sawtooth_helper_is_periodic():
     assert metrics.phase_dispersion(b, 0.551)["combined"] < 0.4
     assert metrics.phase_dispersion(b, 0.551, n_bins=40)["combined"] < 0.15
     assert metrics.phase_dispersion(b, 0.7)["combined"] > 0.85
+
+
+def test_chance_recall_is_small_when_strict_and_large_with_aliases():
+    rng = np.random.default_rng(1)
+    p_true = np.exp(rng.uniform(np.log(0.1), np.log(300.0), 2000))
+    classes = np.where(p_true < 1.0, "short", "long")
+    rows = metrics.chance_recall(p_true, classes, n_draws=5)
+    by = {(r["group"], r["tol"]): r for r in rows}
+    loose, tight = by[("all", 0.1)], by[("all", 0.001)]
+    assert loose["n"] == 2000 and by[("short", 0.1)]["n"] + by[("long", 0.1)]["n"] == 2000
+    # random guesses: the strict recall is small, the alias-tolerant recall is not
+    assert loose["strict@1"] < 0.05 and loose["strict@10"] < 0.3
+    assert loose["ratio@10"] > 0.6 and loose["day@10"] > 0.75
+    assert tight["day@10"] < 0.06
+    assert loose["strict@10"] <= loose["ratio@10"] <= loose["day@10"]
+    # the same seed gives the same numbers
+    assert metrics.chance_recall(p_true, classes, n_draws=5) == rows
+
+
+def test_recall_table_ends_with_the_chance_row():
+    table = {"gaia_id": ["1", "1", "2", "2"], "method": ["a", "b", "a", "b"],
+             "period_true": np.array([2.0, 2.0, 3.0, 3.0]),
+             "periods": [[2.0], [4.0], [3.0], [9.9]],
+             "file_meta": [{"p_min": 1.0, "p_max": 10.0}]}
+    rows = metrics.recall_table(table, tol=0.01, ks=(1, 3))
+    assert [r["method"] for r in rows] == ["a", "b", metrics.RANDOM]
+    assert rows[-1]["n"] == 2 and 0.0 <= rows[-1]["strict@3"] < rows[0]["strict@1"] == 1.0
+    assert metrics.period_range(table) == (1.0, 10.0)
+    assert len(metrics.recall_table(table, ks=(1,), chance=False)) == 2

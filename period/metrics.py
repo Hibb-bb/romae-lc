@@ -7,6 +7,7 @@ a candidates file (see ``period/README.md``).
 Parts:
     match, match_alias       is one period right, and by which relation
     recall_at_k              is the true period among the first k candidates
+    chance_recall            the same for random candidates (the chance level)
     pdm_theta, phase_dispersion, fold_report
                              how tight the folded light curve is
     score_file               read a candidates file and print one table
@@ -30,6 +31,10 @@ RATIOS = ((1, 2), (2, 1), (1, 3), (3, 1), (3, 2), (2, 3))
 DAY_K = (1, 2)
 #: The day frequencies in cycles per day: the solar day and the sidereal day.
 DAY_FREQS = (1.0, 1.0027379)
+#: The period range of the random candidates of the chance level, in days.
+P_MIN, P_MAX = 0.02, 500.0
+#: The name of the chance row in the tables.
+RANDOM = "(random)"
 
 
 def rel_err(p_pred, p_true):
@@ -183,6 +188,11 @@ def recall_at_k(
         stars with a hit among the first k: ``strict@k``, ``ratio@k`` (also
         right up to a small integer ratio) and ``day@k`` (also right as a
         one-day alias).
+
+    Read ``ratio@k`` and ``day@k`` next to :func:`chance_recall`. With six
+    ratios and eight one-day aliases, each with its own tolerance band, a
+    large part of the period range counts as a hit at the loose tolerances:
+    ten random guesses reach ``ratio@10`` of about 0.8 at 10 %.
     """
     if not isinstance(cands, np.ndarray):
         cands = pad_candidates(cands)
@@ -205,6 +215,72 @@ def recall_at_k(
                     row[f"{kind}@{k}"] = float(found.mean()) if found.size else float("nan")
             rows.append(row)
     return rows
+
+
+def chance_recall(
+    p_true,
+    classes: Sequence[str] | None = None,
+    ks: Sequence[int] = KS,
+    tols: Sequence[float] = TOLERANCES,
+    ratios: Sequence = RATIOS,
+    p_min: float = P_MIN,
+    p_max: float = P_MAX,
+    n_draws: int = 20,
+    seed: int = 0,
+) -> list[dict]:
+    """The chance level of :func:`recall_at_k`: the recall of random candidates.
+
+    Each star gets ``max(ks)`` random candidate periods, drawn evenly in
+    log period between ``p_min`` and ``p_max`` (the range the methods
+    searched). They are scored against the same true periods with the same
+    rules. This is done ``n_draws`` times and the shares are averaged. The
+    rows have the same keys as the rows of :func:`recall_at_k`.
+
+    A method is only as good as its distance from these numbers. The strict
+    recall of random candidates is small. The alias-tolerant recall is not:
+    see the note in :func:`recall_at_k`.
+    """
+    if not 0 < p_min < p_max:
+        raise ValueError(f"need 0 < p_min < p_max, got {p_min}, {p_max}")
+    p_true = np.asarray(p_true, dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    total: list[dict] | None = None
+    for _ in range(max(int(n_draws), 1)):
+        cands = np.exp(rng.uniform(np.log(p_min), np.log(p_max), size=(p_true.size, max(ks))))
+        rows = recall_at_k(cands, p_true, classes, ks=ks, tols=tols, ratios=ratios)
+        if total is None:
+            total = rows
+        else:
+            for acc, row in zip(total, rows):
+                for key in row:
+                    if "@" in key:
+                        acc[key] += row[key]
+    for acc in total:
+        for key in acc:
+            if "@" in key:
+                acc[key] /= max(int(n_draws), 1)
+    return total
+
+
+def unique_stars(table: dict) -> np.ndarray:
+    """The index of the first row of each star of a candidates table."""
+    ids = table.get("gaia_id")
+    if ids is None:
+        return np.arange(len(table["period_true"]))
+    seen, keep = set(), []
+    for i, gid in enumerate(ids):
+        if gid not in seen:
+            seen.add(gid)
+            keep.append(i)
+    return np.asarray(keep, dtype=np.int64)
+
+
+def period_range(table: dict) -> tuple[float, float]:
+    """The period range the files were searched in (from their notes), else the default."""
+    for meta in table.get("file_meta") or []:
+        if meta.get("p_min") and meta.get("p_max"):
+            return float(meta["p_min"]), float(meta["p_max"])
+    return P_MIN, P_MAX
 
 
 def top1_relations(cands, p_true, tol: float = 0.01, ratios: Sequence = RATIOS) -> dict:
@@ -357,11 +433,19 @@ def format_table(rows: list[dict], columns: Sequence[str] | None = None, digits:
     return "\n".join(lines)
 
 
-def recall_table(table: dict, tol: float = 0.01, ks: Sequence[int] = KS) -> list[dict]:
+def recall_table(
+    table: dict, tol: float = 0.01, ks: Sequence[int] = KS, chance: bool = True,
+    p_min: float | None = None, p_max: float | None = None,
+) -> list[dict]:
     """One row per method: recall at k (strict, ratio, day) over all stars.
 
     ``table`` is what :func:`period.io.read_candidates` returns: a dict of
     columns with one entry per (star, method).
+
+    With ``chance`` the last row, named "(random)", is the chance level:
+    random candidates for the same stars (see :func:`chance_recall`), drawn
+    in ``[p_min, p_max]``. The range is taken from the notes of the files
+    when it is not given.
     """
     methods = np.asarray(table["method"], dtype=object)
     p_true = np.asarray(table["period_true"], dtype=np.float64)
@@ -374,7 +458,22 @@ def recall_table(table: dict, tol: float = 0.01, ks: Sequence[int] = KS) -> list
         row = {"method": m, "n": r["n"], "failed": int(failed[sel].sum())}
         row.update({key: r[key] for key in r if "@" in key})
         rows.append(row)
+    if chance and rows:
+        lo, hi = period_range(table)
+        lo, hi = p_min or lo, p_max or hi
+        r = chance_recall(p_true[unique_stars(table)], ks=ks, tols=(tol,), p_min=lo, p_max=hi)[0]
+        row = {"method": RANDOM, "n": r["n"], "failed": 0}
+        row.update({key: r[key] for key in r if "@" in key})
+        rows.append(row)
     return rows
+
+
+CHANCE_NOTE = (
+    "The row (random) is the chance level: {k} random periods per star, even in log period "
+    "from {lo:g} to {hi:g} d, scored against the same true periods. Read every number against "
+    "it. ratio@k and day@k accept many periods (6 ratios, 8 one-day aliases), so at a loose "
+    "tolerance random guesses score high there."
+)
 
 
 def score_file(paths, tol: float = 0.01, ks: Sequence[int] = KS, show: bool = True) -> list[dict]:
@@ -383,13 +482,17 @@ def score_file(paths, tol: float = 0.01, ks: Sequence[int] = KS, show: bool = Tr
     The table has one row per method. ``strict@k``: the true period is among
     the first k candidates within ``tol``. ``ratio@k``: also right when a
     candidate is the true period times a small integer ratio. ``day@k``:
-    also right when a candidate is a one-day alias. ``python -m period.score``
+    also right when a candidate is a one-day alias. The last row, "(random)",
+    is the chance level (see :func:`chance_recall`). ``python -m period.score``
     prints more (per class, per tolerance, timing).
     """
     from period.io import read_candidates
 
-    rows = recall_table(read_candidates(paths), tol=tol, ks=ks)
+    table = read_candidates(paths)
+    rows = recall_table(table, tol=tol, ks=ks)
     if show:
+        lo, hi = period_range(table)
         print(f"recall at k, tolerance {tol:g} (share of stars)")
         print(format_table(rows))
+        print(CHANCE_NOTE.format(k=max(ks), lo=lo, hi=hi))
     return rows

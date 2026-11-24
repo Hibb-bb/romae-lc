@@ -15,6 +15,11 @@ Tables:
        ratio@k   also right when a candidate is the true period times a
                  small integer ratio (1/2, 2, 1/3, 3, 3/2, 2/3)
        day@k     also right when a candidate is a one-day sampling alias
+     The last row of each block, "(random)", is the chance level: random
+     candidates for the same stars, even in log period over the searched
+     range. ratio@k and day@k accept many periods, so at the loose
+     tolerances random guesses score high there (about 0.8 for ratio@10 at
+     10 %). Read every number against this row.
   2. the same per class, at one tolerance
   3. how the first candidate relates to the true period (counts)
   4. timing: median and mean seconds per star, stars per second
@@ -58,6 +63,16 @@ def class_rows(table, tol: float, ks, field: str) -> list[dict]:
             row = {"method": m, "class": r["group"] or "(none)", "n": r["n"]}
             row.update({key: r[key] for key in r if "@" in key})
             rows.append(row)
+    # the chance level of each class: random candidates for the same stars
+    stars = metrics.unique_stars(table)
+    lo, hi = metrics.period_range(table)
+    for r in metrics.chance_recall(table["period_true"][stars], classes[stars], ks=ks,
+                                   tols=(tol,), p_min=lo, p_max=hi):
+        if r["group"] == "all":
+            continue
+        row = {"method": metrics.RANDOM, "class": r["group"] or "(none)", "n": r["n"]}
+        row.update({key: r[key] for key in r if "@" in key})
+        rows.append(row)
     return rows
 
 
@@ -201,6 +216,8 @@ def main(argv=None) -> int:
     for tol, rows in result["recall"].items():
         print(f"\nRecall at k, tolerance {float(tol):.1%} (share of stars)")
         print(metrics.format_table(rows))
+    lo, hi = metrics.period_range(table)
+    print("\n" + metrics.CHANCE_NOTE.format(k=max(args.ks), lo=lo, hi=hi))
 
     if not args.no_classes:
         result["recall_per_class"] = class_rows(table, args.class_tol, args.ks, args.class_field)
