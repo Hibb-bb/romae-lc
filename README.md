@@ -569,6 +569,12 @@ These known problems are still there.
 - **A checkpoint trained with a removed option cannot be loaded or resumed here.** The scripts say so
   and name the git tag `pre-cleanup`, which holds the full old tree.
 
+## Period-finding baselines (`period/`)
+
+The folder `period/` holds the classical period-finding baselines (cuPeriod, nifty-ls) and the
+shared scoring of candidate periods. It has its own Python environment (`period/.venv`) and does
+not import `src/` or `experiments/`. See [`period/README.md`](period/README.md).
+
 ## Credits
 
 RoMAE: Zivanovic et al. 2025, [arXiv:2505.20535](https://arxiv.org/abs/2505.20535).
