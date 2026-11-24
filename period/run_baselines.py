@@ -9,11 +9,17 @@ Every method of a star gets the same grid (``period/grid.py``), built from
 the baseline of the star over the chosen bands. Each method is run once on a
 small made-up star first, so that the start-up cost (compiling, plans) is
 not in the seconds per star; the warm-up seconds are kept in the file notes.
+
+A long run is safe to kill. The rows go to piece files in ``<out>.parts/``
+as the run goes (every ``--part-stars`` stars or ``--part-minutes`` minutes).
+Run the same command again and it goes on after the last piece. At the end
+the pieces are joined into ``<out>``. ``--fresh`` throws old pieces away.
 """
 
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 import time
 from pathlib import Path
@@ -21,8 +27,8 @@ from pathlib import Path
 import numpy as np
 
 from period import grid as grid_mod
-from period.data import iter_stars
-from period.io import CandidateWriter, make_row
+from period.data import count_rows, iter_stars
+from period.io import PartWriter, make_row
 from period.methods import METHODS, parse_methods, run_method
 
 DEFAULT_ROOT = "/projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2"
@@ -39,6 +45,18 @@ def parse_shard(text: str | None) -> tuple[int, int]:
     if not 0 <= i < n:
         raise ValueError(f"--shard I/N needs 0 <= I < N, got {text!r}")
     return i, n
+
+
+class Stopped(BaseException):
+    """The run got a signal to stop (the time limit of a job, or ``kill``).
+
+    Not an ``Exception``: a method wrapper records every ``Exception`` as the
+    error of that star and goes on, and a stop must not end like that.
+    """
+
+
+def _stop(signum, frame):
+    raise Stopped(signal.Signals(signum).name)
 
 
 def warm_up(methods: list[str], backend: str, k: int) -> dict[str, float]:
@@ -92,6 +110,14 @@ def main(argv=None) -> int:
                     help="I/N: take the stars whose index is I modulo N (after --max-stars)")
     ap.add_argument("--out", default=None, help="the parquet file to write")
     ap.add_argument("--no-warm-up", action="store_true")
+    ap.add_argument("--no-refine", action="store_true",
+                    help="keep the candidates on the grid (no parabola through the peak)")
+    ap.add_argument("--part-stars", type=int, default=100,
+                    help="write a piece file after this many stars")
+    ap.add_argument("--part-minutes", type=float, default=10.0,
+                    help="or after this many minutes, whichever comes first")
+    ap.add_argument("--fresh", action="store_true",
+                    help="throw away the pieces of an earlier run with the same --out")
     args = ap.parse_args(argv)
 
     methods = parse_methods(args.methods)
@@ -110,64 +136,108 @@ def main(argv=None) -> int:
           f"at most {args.max_freq:,} frequencies")
     print(f"shard    {shard[0]}/{shard[1]}    out {out}", flush=True)
 
-    warm = {}
-    if not args.no_warm_up:
-        warm = {m: s for b in ("cpu", "gpu") for m, s in
-                warm_up([m for m in methods if backend_of(m) == b], b, args.k).items()}
-
     meta = {
         "root": str(args.root), "split": args.split, "surveys": surveys, "methods": methods,
         "k": args.k, "p_min": args.p_min, "p_max": args.p_max, "oversample": args.oversample,
         "max_freq": args.max_freq, "max_stars": args.max_stars, "backend": args.backend,
         "nifty_backend": nifty_backend, "shard": f"{shard[0]}/{shard[1]}",
-        "warmup_seconds": warm, "command": " ".join(sys.argv),
+        "refine": not args.no_refine, "command": " ".join(sys.argv),
     }
-    writer = CandidateWriter(out, meta)
-    n_stars = n_capped = n_errors = 0
-    worst_oversample = np.inf
-    start = time.perf_counter()
-    stars = iter_stars(args.root, args.split, surveys, args.max_stars)
-    for index, star in enumerate(stars):
-        if index % shard[1] != shard[0]:
-            continue
-        common = dict(class_str=star.class_str, superclass_str=star.superclass_str)
-        try:
-            grid = grid_mod.frequency_grid(
-                star.baseline, args.p_min, args.p_max, args.oversample, args.max_freq
-            )
-        except ValueError as exc:  # all points at the same time
-            for m in methods:
-                writer.add(make_row(star.gaia_id, m, star.period, [], n_points=star.n_points,
-                                    error=f"grid: {exc}", **common))
-            n_stars += 1
-            n_errors += len(methods)
-            continue
-        if grid.capped:
-            n_capped += 1
-            worst_oversample = min(worst_oversample, grid.oversample_eff)
-            if n_capped <= 5:
-                print(f"star {star.gaia_id}: {grid.describe()}", flush=True)
-        for m in methods:
-            res = run_method(m, star.bands, grid, args.k, backend_of(m))
-            n_errors += bool(res.error)
-            writer.add(make_row(
-                star.gaia_id, m, star.period, res.periods, scores=res.scores,
-                seconds=res.seconds, n_points=res.n_points, n_freq=res.n_freq, band=res.band,
-                backend=res.backend, grid_capped=grid.capped, error=res.error, **common,
-            ))
-        n_stars += 1
-        if n_stars == 1:
-            print(f"first grid: {grid.describe()}", flush=True)
-        if n_stars % 50 == 0:
-            rate = n_stars / (time.perf_counter() - start)
-            print(f"{n_stars} stars, {rate:.2f} stars/s, {n_errors} errors", flush=True)
-    total = time.perf_counter() - start
-    writer.close({"n_stars": n_stars, "n_capped": n_capped, "total_seconds": total})
+    # Open the pieces first: wrong settings must stop the run before the warm-up.
+    try:
+        writer = PartWriter(out, meta, args.part_stars, 60.0 * args.part_minutes,
+                            resume=not args.fresh)
+    except ValueError as exc:  # pieces of a run with other settings
+        print(f"ERROR: {exc}", flush=True)
+        return 2
+    skip = writer.stars_done
+    if skip:
+        print(f"RESUME: {skip} stars are already in {writer.dir} ({len(writer.parts)} pieces). "
+              f"They are skipped. Use --fresh to start again.", flush=True)
 
-    print(f"done: {n_stars} stars, {writer.n_rows} rows, {total:.1f} s, {n_errors} rows with an error")
-    if n_capped:
-        print(f"FREQUENCY CAP HIT for {n_capped} stars: their grid has fewer than "
-              f"{args.oversample:g} points per peak (the lowest: {worst_oversample:.2f}). "
+    n_todo = count_rows(args.root, args.split)
+    if args.max_stars is not None:
+        n_todo = min(n_todo, args.max_stars)
+    n_todo = len(range(shard[0], n_todo, shard[1]))  # the stars of this shard (at most)
+
+    warm = {}
+    if not args.no_warm_up:
+        warm = {m: s for b in ("cpu", "gpu") for m, s in
+                warm_up([m for m in methods if backend_of(m) == b], b, args.k).items()}
+    writer.meta["warmup_seconds"] = warm
+
+    def progress(n_new: int, seconds: float) -> str:
+        rate = n_new / seconds
+        left = max(n_todo - skip - n_new, 0)
+        return (f"{skip + n_new} of about {n_todo} stars, {rate:.2f} stars/s, "
+                f"about {left / rate / 3600:.1f} h left at this rate")
+
+    n_new = 0
+    start = time.perf_counter()
+    try:
+        old_handler = signal.signal(signal.SIGTERM, _stop)
+    except ValueError:  # not in the main thread: no handler; the pieces still protect the run
+        old_handler = None
+    try:
+        stars = iter_stars(args.root, args.split, surveys, args.max_stars)
+        n_seen = 0  # stars of this shard, in the order of the run
+        for index, star in enumerate(stars):
+            if index % shard[1] != shard[0]:
+                continue
+            n_seen += 1
+            if n_seen <= skip:
+                continue
+            if n_new == 0:
+                start = time.perf_counter()  # the skipped stars are not in the rate
+            common = dict(class_str=star.class_str, superclass_str=star.superclass_str)
+            try:
+                grid = grid_mod.frequency_grid(
+                    star.baseline, args.p_min, args.p_max, args.oversample, args.max_freq
+                )
+            except ValueError as exc:  # all points at the same time
+                writer.add_star([
+                    make_row(star.gaia_id, m, star.period, [], n_points=star.n_points,
+                             error=f"grid: {exc}", **common) for m in methods])
+                n_new += 1
+                continue
+            if grid.capped and writer.done["n_capped"] + writer.pending["n_capped"] < 5:
+                print(f"star {star.gaia_id}: {grid.describe()}", flush=True)
+            rows = []
+            for m in methods:
+                res = run_method(m, star.bands, grid, args.k, backend_of(m),
+                                 refine=not args.no_refine)
+                rows.append(make_row(
+                    star.gaia_id, m, star.period, res.periods, scores=res.scores,
+                    seconds=res.seconds, n_points=res.n_points, n_freq=res.n_freq, band=res.band,
+                    backend=res.backend, grid_capped=grid.capped, error=res.error, **common,
+                ))
+            writer.add_star(rows, grid.capped, grid.oversample_eff)
+            n_new += 1
+            if n_new == 1:
+                print(f"first grid: {grid.describe()}", flush=True)
+            if n_new in (5, 20) or n_new % 50 == 0:
+                errors = writer.done["n_errors"] + writer.pending["n_errors"]
+                print(f"{progress(n_new, time.perf_counter() - start)}, {errors} rows with an error",
+                      flush=True)
+    except (Stopped, KeyboardInterrupt) as exc:
+        # The star that was running is lost; every star before it is kept.
+        writer.checkpoint()
+        print(f"STOPPED ({type(exc).__name__} {exc}): {writer.done['n_stars']} stars are safe in "
+              f"{writer.dir}. Run the same command again to go on, or score the pieces now: "
+              f"python -m period.score {writer.dir}", flush=True)
+        return 130
+    finally:
+        if old_handler is not None:
+            signal.signal(signal.SIGTERM, old_handler)
+    total = time.perf_counter() - start
+    writer.close()
+    done = writer.done
+
+    print(f"done: {done['n_stars']} stars, {done['n_rows']} rows, {total:.1f} s, "
+          f"{done['n_errors']} rows with an error")
+    if done["n_capped"]:
+        print(f"FREQUENCY CAP HIT for {done['n_capped']} stars: their grid has fewer than "
+              f"{args.oversample:g} points per peak (the lowest: {writer.worst_oversample:.2f}). "
               f"Raise --max-freq to avoid this.")
     else:
         print("the frequency cap was not hit")

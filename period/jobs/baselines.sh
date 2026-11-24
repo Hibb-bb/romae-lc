@@ -14,14 +14,24 @@
 # Submit from the repo root. The log folder must exist first:
 #   mkdir -p period/logs
 #   sbatch period/jobs/baselines.sh
-#   SURVEYS="ZTF" METHODS=all sbatch period/jobs/baselines.sh
+#   SURVEYS="ZTF" METHODS=all sbatch --array=0-7 period/jobs/baselines.sh
 #   sbatch --array=0-7 period/jobs/baselines.sh          (8 jobs, each takes one eighth of the stars)
 # After a job array, score all shards together:
 #   period/.venv/bin/python -m period.score period/results/baselines_test_ZTF_shard*of8.parquet
 #
+# A job that is killed (time limit) loses at most the last 10 minutes: the rows are in
+# OUT.parts/ (see period/io.py). Submit the same job again and it goes on from there.
+#
+# Time. On the CPU with 16 threads, every band: METHODS=all needs about 29 s per star, so
+# about 41 h for the 5,133 test stars. That does not fit in the 12 h of one job. So when the
+# cuPeriod methods run on the CPU, a job with slow methods must be split (--array, SHARD) or
+# cut (MAX_STARS); otherwise the script stops at once. FORCE=1 runs it anyway (then submit it
+# again until it is done). The speed on the GPU is not known yet: the run prints the hours
+# that are left at the current rate, so look at the log after a few minutes.
+#
 # Settings (environment):
 #   SURVEYS    surveys to use, with spaces: "ZTF", "ZTF ATLAS ASASSN" (default: every band)
-#   METHODS    comma list, or "fast", or "all" (default all)
+#   METHODS    comma list, or "fast", or "all" (default fast; "all" adds the slow methods)
 #   MAX_STARS  use only the first stars (default: all stars)
 #   BACKEND    gpu or cpu (default gpu; falls back to cpu when the GPU check fails)
 #   SHARD      I/N: take the stars whose index is I modulo N (default: the array task, else all)
@@ -31,6 +41,7 @@
 #   OUT        the parquet file to write (default: a name in period/results/)
 #   RUN_ARGS   extra flags for period.run_baselines (for example "--p-max 1000")
 #   SCORE_ARGS extra flags for period.score (for example "--fold")
+#   FORCE      1: run slow methods on the CPU as one job anyway (see "Time" above)
 N=${SLURM_CPUS_PER_TASK:-16}
 export OMP_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N NUMBA_NUM_THREADS=$N PYTHONUNBUFFERED=1
 source period/.venv/bin/activate
@@ -63,7 +74,21 @@ if [ -z "${OUT:-}" ]; then
     OUT=$OUT.parquet
 fi
 
-args=(--split "$SPLIT" --methods "${METHODS:-all}" --k "${K:-10}"
+METHODS=${METHODS:-fast}
+if [ "$BACKEND" = cpu ] && [ -z "${SHARD:-}" ] && [ -z "${MAX_STARS:-}" ] && [ "${FORCE:-0}" != 1 ] \
+        && echo ",$METHODS," | grep -qE ',(all|bls|bls_mb|stringlength|stringlength_mb|supersmoother|supersmoother_mb|mhaov_mb)[, ]'; then
+    echo "STOP: METHODS=$METHODS has slow methods and the cuPeriod methods run on the CPU."
+    echo "All methods need about 29 s per star on the CPU: about 41 h for the 5,133 test stars,"
+    echo "more than the 12 h of this job. Do one of these and submit again:"
+    echo "  sbatch --array=0-7 period/jobs/baselines.sh    (8 jobs of about 5 h)"
+    echo "  METHODS=fast                                    (the fast methods only)"
+    echo "  MAX_STARS=500                                   (fewer stars)"
+    echo "  FORCE=1                                         (run anyway; submit again to go on)"
+    echo "exit 2"
+    exit 2
+fi
+
+args=(--split "$SPLIT" --methods "$METHODS" --k "${K:-10}"
       --backend "$BACKEND" --nifty-backend "$NIFTY_BACKEND" --out "$OUT")
 [ -n "${ROOT:-}" ] && args+=(--root "$ROOT")
 [ -n "${SURVEYS:-}" ] && args+=(--surveys $SURVEYS)
@@ -74,6 +99,10 @@ st=0
 python -m period.run_baselines "${args[@]}" ${RUN_ARGS:-} || st=$?
 if [ $st = 0 ]; then
     python -m period.score "$OUT" --out "${OUT%.parquet}.json" ${SCORE_ARGS:-} || st=$?
+else
+    echo "The run did not finish. Rows written so far are in $OUT.parts/ ."
+    echo "Submit the same job again to go on. To score what is there now:"
+    echo "  period/.venv/bin/python -m period.score $OUT.parts"
 fi
 echo "exit $st"
 exit $st

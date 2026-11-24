@@ -83,6 +83,22 @@ def split_files(root: str | Path, split: str) -> list[Path]:
     return files
 
 
+def count_rows(root: str | Path, split: str = "test") -> int:
+    """The number of rows of one split (an upper limit for the number of stars).
+
+    It reads only the batch headers of the memory-mapped files, so it is fast.
+    """
+    import pyarrow as pa
+    import pyarrow.ipc as ipc
+
+    n = 0
+    for path in split_files(root, split):
+        with pa.memory_map(str(path), "r") as source:
+            for batch in ipc.open_stream(source):
+                n += batch.num_rows
+    return n
+
+
 def _list_parts(lists, dtype, fill):
     """A list column as (offsets, flat values, row-is-valid).
 

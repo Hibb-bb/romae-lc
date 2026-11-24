@@ -6,8 +6,10 @@ import numpy as np
 import pytest
 
 from period import metrics
-from period.grid import log_period_grid
+from period.grid import frequency_grid, log_period_grid
 from period.methods import METHODS, best_band, parse_methods, run_method
+
+from .conftest import BASELINE, make_bands
 
 
 def in_top(res, period, n=3, tol=0.01):
@@ -43,6 +45,28 @@ def test_eclipse_up_to_a_ratio(name, eclipse, grid):
 def test_sawtooth(name, sawtooth, grid):
     res = run_method(name, sawtooth, grid, k=3)
     assert res.ok and in_top(res, 0.551), (name, res.periods, res.error)
+
+
+@pytest.mark.parametrize("name", ["nifty_ls", "gls", "pdm"])
+def test_long_periods_are_not_tied_to_the_grid(name):
+    # On the common grid a long period is badly resolved: half a grid step is
+    # P / (2 x 5 x 1000 d), about 1 % at 100 d. The parabola must do much better.
+    grid = frequency_grid(BASELINE, p_min=1.0, p_max=500.0)
+    raw, fine = [], []
+    for i, p in enumerate(np.linspace(60.0, 160.0, 12)):
+        star = make_bands("sine", p, seed=20 + i, sizes={"r_ZTF": 400}, noise=0.005)
+        for errs, refine in ((raw, False), (fine, True)):
+            res = run_method(name, star, grid, k=5, refine=refine)
+            assert res.ok, res.error
+            errs.append(np.min(np.abs(res.periods / p - 1.0)))
+    raw, fine = np.array(raw), np.array(fine)
+    assert np.median(raw) > 1e-3                      # the grid alone misses the 0.1 % tolerance
+    assert np.median(fine) < 0.2 * np.median(raw), (name, np.median(raw), np.median(fine))
+    assert np.mean(fine < 1e-3) >= 0.75, (name, fine)
+    # refine=False gives grid points
+    res = run_method(name, star, grid, k=3, refine=False)
+    steps = (1.0 / res.periods - grid.f_min) / grid.df
+    assert np.allclose(steps, np.round(steps), atol=1e-6)
 
 
 def test_scores_are_ordered_best_first(sine, grid):

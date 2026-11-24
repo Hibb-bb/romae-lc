@@ -13,6 +13,12 @@ the frequency is less than the width of one peak.
 
 Used for nifty-ls, which has no peak picker. cuPeriod has its own
 (``Periodogram.best_periods``: local maxima at least 3 Rayleigh widths apart).
+
+Both pickers return grid points. :func:`refine_peaks` then moves each peak
+to the top of the parabola through the peak sample and its two neighbours.
+Without this step the error of a candidate is up to half a grid step, and
+on a grid that is even in frequency half a step is a relative period error
+of ``P * df / 2``: more than 0.1 % for long periods.
 """
 
 from __future__ import annotations
@@ -87,3 +93,41 @@ def pick_peaks(
             if len(chosen) >= k:
                 break
     return np.asarray(chosen, dtype=np.int64)
+
+
+def refine_peaks(frequency: np.ndarray, score: np.ndarray, idx) -> np.ndarray:
+    """The frequencies of the peaks at ``idx``, moved off the grid.
+
+    For each peak: a parabola through the sample and its two neighbours, and
+    the frequency where the parabola has its top (or its bottom, for a score
+    where low is good; both work). The result is never more than about half
+    a grid step away from the sample.
+
+    The grid frequency is kept when the peak is at an end of the grid, when a
+    value is not finite, or when the sample is not the highest (lowest) of
+    the three.
+
+    Args:
+        frequency: The trial frequencies, sorted (any spacing).
+        score: The periodogram value at each frequency.
+        idx: The indices of the peaks (from a peak picker).
+    """
+    frequency = np.asarray(frequency, dtype=np.float64)
+    score = np.asarray(score, dtype=np.float64)
+    idx = np.asarray(idx, dtype=np.int64).ravel()
+    out = frequency[idx].copy()
+    inner = np.flatnonzero((idx > 0) & (idx < frequency.size - 1))
+    if inner.size == 0:
+        return out
+    i = idx[inner]
+    x1, y0, y1, y2 = frequency[i], score[i - 1], score[i], score[i + 1]
+    a = x1 - frequency[i - 1]  # step to the left neighbour  (> 0 on a rising grid)
+    b = x1 - frequency[i + 1]  # step to the right neighbour (< 0 on a rising grid)
+    d0, d2 = y1 - y0, y1 - y2
+    with np.errstate(all="ignore"):
+        shift = -0.5 * (a * a * d2 - b * b * d0) / (a * d2 - b * d0)
+    top = ((d0 >= 0) & (d2 >= 0)) | ((d0 <= 0) & (d2 <= 0))  # the sample is the extreme one
+    lo, hi = np.minimum(-a, -b), np.maximum(-a, -b)
+    ok = top & np.isfinite(shift) & (shift > lo) & (shift < hi)
+    out[inner[ok]] = x1[ok] + shift[ok]
+    return out

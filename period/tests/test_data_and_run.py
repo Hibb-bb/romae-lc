@@ -9,7 +9,8 @@ import pytest
 
 from period import metrics, run_baselines, score
 from period.data import iter_stars, split_files
-from period.io import make_row, read_candidates, read_meta, write_candidates
+from period.data import count_rows
+from period.io import PartWriter, make_row, parts_dir, read_candidates, read_meta, write_candidates
 
 from .conftest import PERIODS, band_cell, write_dataset
 
@@ -151,13 +152,78 @@ def test_runner_and_score_end_to_end(tiny_root, tmp_path, capsys):
     timing = {r["method"]: r for r in result["timing"]}
     assert timing["pdm"]["stars"] == len(PERIODS) and timing["pdm"]["median_s"] > 0
     fold = {r["method"]: r for r in result["fold"]}
-    # The candidate sits on a grid point, so its fold is a little less tight than the fold at
-    # the exact period: as_tight may be below 1 here.
     assert fold["nifty_ls"]["theta_pred"] < 0.2 and fold["nifty_ls"]["theta_true"] < 0.2
     assert 0.0 <= fold["nifty_ls"]["as_tight"] <= 1.0 and fold["nifty_ls"]["n"] == len(PERIODS)
+    # the grid limit: half a step of this grid is 1e-4 c/d, so 0.1 % is reached at 10 d
+    assert "Grid limit" in printed and "The candidates were refined" in printed
+    limit = {r["tolerance"]: r for r in result["grid_limit"]["rows"]}
+    assert limit["0.1%"]["stars_above"] == 0 and 9.0 < limit["0.1%"]["period_above_d"] < 11.0
     # the shards are scored together
     assert score.main([str(p) for p in parts] + ["--no-classes"]) == 0
     assert f"{len(PERIODS)} stars" in capsys.readouterr().out
+
+
+def test_a_killed_run_keeps_its_stars_and_goes_on(tiny_root, tmp_path, capsys, monkeypatch):
+    assert count_rows(tiny_root, "test") == len(PERIODS)
+    out = tmp_path / "long.parquet"
+    args = ["--root", str(tiny_root), "--surveys", "ZTF", "--methods", "nifty_ls,gls",
+            "--k", "3", "--p-min", "0.1", "--p-max", "50", "--no-warm-up",
+            "--part-stars", "2", "--out", str(out)]
+    real = run_baselines.run_method
+    calls = {"n": 0}
+
+    def dies_in_star_four(*a, **kw):  # two methods per star: call 8 is the end of star four
+        calls["n"] += 1
+        if calls["n"] == 8:
+            raise run_baselines.Stopped("SIGTERM")
+        return real(*a, **kw)
+
+    monkeypatch.setattr(run_baselines, "run_method", dies_in_star_four)
+    assert run_baselines.main(args) == 130
+    printed = capsys.readouterr().out
+    assert "STOPPED" in printed and "3 stars are safe" in printed
+    parts = parts_dir(out)
+    assert not out.exists() and len(list(parts.glob("part-*.parquet"))) == 2
+    # the pieces are complete files: read them and score them as they are
+    got = read_candidates(parts)
+    assert got["gaia_id"] == ["1000", "1000", "1001", "1001", "1002", "1002"]
+    assert score.main([str(parts), "--no-classes"]) == 0
+    assert "3 stars" in capsys.readouterr().out
+
+    # other settings do not mix with these pieces
+    assert run_baselines.main(args + ["--k", "4"]) == 2
+    assert "other settings (k)" in capsys.readouterr().out
+
+    # the same command goes on after star three and joins the pieces
+    monkeypatch.setattr(run_baselines, "run_method", real)
+    (parts / "part-00009.parquet.tmp").write_bytes(b"PAR1")      # left by a kill: ignored
+    assert run_baselines.main(args) == 0
+    printed = capsys.readouterr().out
+    assert "RESUME: 3 stars" in printed and "done: 6 stars, 12 rows" in printed
+    assert out.exists() and not parts.exists()
+    got = read_candidates(out)
+    assert got["gaia_id"] == [str(1000 + i) for i in range(6) for _ in range(2)]
+    assert read_meta(out)["n_stars"] == 6 and read_meta(out)["refine"] is True
+
+    # --fresh throws old pieces away
+    monkeypatch.setattr(run_baselines, "run_method", dies_in_star_four)
+    calls["n"] = 0
+    assert run_baselines.main(args) == 130
+    monkeypatch.setattr(run_baselines, "run_method", real)
+    assert run_baselines.main(args + ["--fresh", "--k", "4"]) == 0
+    assert "RESUME" not in capsys.readouterr().out
+    assert len(read_candidates(out)["gaia_id"]) == 12
+
+
+def test_part_writer_by_time(tmp_path):
+    writer = PartWriter(tmp_path / "t.parquet", {"k": 1}, part_stars=1000, part_seconds=0.0)
+    for i in range(3):
+        writer.add_star([make_row(str(i), "m", 1.0, [1.0])], capped=i == 1, oversample_eff=2.5)
+    assert len(writer.parts) == 3 and writer.done["n_capped"] == 1
+    again = PartWriter(tmp_path / "t.parquet", {"k": 1})
+    assert again.stars_done == 3 and again.worst_oversample == 2.5
+    again.close()
+    assert read_candidates(tmp_path / "t.parquet")["gaia_id"] == ["0", "1", "2"]
 
 
 def test_shard_text():

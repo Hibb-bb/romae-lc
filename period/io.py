@@ -24,6 +24,12 @@ Columns (the first four are needed for scoring; the rest may be missing):
 Notes about the file (not per row) are kept in the parquet metadata under
 the key ``period_meta`` as JSON (the command line, warm-up seconds, ...).
 
+A long run writes pieces first (:class:`PartWriter`): the folder
+``<out>.parts/`` with numbered files, each a complete candidates file. When
+the run ends the pieces are joined into ``<out>`` and the folder goes away.
+If the run is killed, the pieces stay; they can be scored (give the folder
+to ``period.score``) and the same command goes on after the last piece.
+
 Only pyarrow and numpy are needed, so the main environment can write and
 read these files too.
 """
@@ -31,6 +37,8 @@ read these files too.
 from __future__ import annotations
 
 import json
+import shutil
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -87,40 +95,166 @@ def make_row(gaia_id, method, period_true, periods, **more) -> dict:
 
 
 class CandidateWriter:
-    """Write rows in pieces; the file gets its final name only when closed."""
+    """Write the rows of one file. The file gets its final name only when closed."""
 
     def __init__(self, path: str | Path, meta: dict | None = None):
-        import pyarrow.parquet as pq
-
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.tmp = self.path.with_name(self.path.name + ".tmp")
-        self.schema = schema()
         self.meta = dict(meta or {})
-        self.writer = pq.ParquetWriter(str(self.tmp), self.schema)
         self.rows: list[dict] = []
-        self.n_rows = 0
 
     def add(self, row: dict) -> None:
         self.rows.append(row)
-        if len(self.rows) >= 2000:
-            self.flush()
-
-    def flush(self) -> None:
-        import pyarrow as pa
-
-        if self.rows:
-            self.writer.write_table(pa.Table.from_pylist(self.rows, schema=self.schema))
-            self.n_rows += len(self.rows)
-            self.rows = []
 
     def close(self, meta: dict | None = None) -> None:
-        """Finish the file. ``meta`` is added to the notes of the file."""
-        self.flush()
+        """Write the file. ``meta`` is added to the notes of the file."""
         self.meta.update(meta or {})
-        self.writer.add_key_value_metadata({META_KEY.decode(): json.dumps(self.meta)})
-        self.writer.close()
-        self.tmp.replace(self.path)
+        _write_file(self.path, self.rows, self.meta)
+
+
+def _write_file(path: Path, rows, meta: dict) -> None:
+    """One readable parquet file. It appears under its name only when complete."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = rows if isinstance(rows, pa.Table) else pa.Table.from_pylist(list(rows), schema=schema())
+    table = table.replace_schema_metadata({META_KEY.decode(): json.dumps(meta)})
+    tmp = path.with_name(path.name + ".tmp")
+    pq.write_table(table, str(tmp))
+    tmp.replace(path)
+
+
+#: Notes that may differ between the pieces of one run.
+_FREE_NOTES = ("command", "warmup_seconds", "part")
+
+
+class PartWriter:
+    """Write a long run in pieces, so that a run that is killed loses little.
+
+    The rows of whole stars go to numbered piece files in the folder
+    ``<out>.parts/`` (``part-00000.parquet``, ...). Every piece is a complete
+    candidates file and can be read and scored at once. A new piece is
+    written after ``part_stars`` stars or ``part_seconds`` seconds, whichever
+    comes first. :meth:`close` joins the pieces into ``<out>`` and removes
+    the folder.
+
+    Start again with the same ``<out>`` and ``resume=True``: the pieces that
+    are there are kept, and :attr:`stars_done` says how many stars (in the
+    order of the run) they hold, so the run can skip them. The settings of
+    the run (``meta`` without the command and the warm-up) must be the same
+    as in the pieces; if not, a ValueError says so.
+    """
+
+    def __init__(self, path: str | Path, meta: dict | None = None, part_stars: int = 100,
+                 part_seconds: float = 600.0, resume: bool = True):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.dir = parts_dir(self.path)
+        self.meta = dict(meta or {})
+        self.part_stars = max(1, int(part_stars))
+        self.part_seconds = float(part_seconds)
+        self.done = {"n_stars": 0, "n_rows": 0, "n_errors": 0, "n_capped": 0, "seconds": 0.0}
+        self.worst_oversample = float("inf")
+        if self.dir.is_dir() and not resume:
+            shutil.rmtree(self.dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        for junk in self.dir.glob("*.tmp"):  # a piece that was being written when the run died
+            junk.unlink()
+        self.parts = sorted(self.dir.glob("part-*.parquet"))
+        mine = self._settings(self.meta)
+        for part in self.parts:
+            old = read_meta(part)
+            theirs = self._settings(old)
+            if theirs != mine:
+                diff = sorted(k for k in set(mine) | set(theirs) if mine.get(k) != theirs.get(k))
+                raise ValueError(
+                    f"{self.dir} holds pieces of a run with other settings ({', '.join(diff)}). "
+                    f"Use another --out, or --fresh to throw the pieces away."
+                )
+            for key in self.done:
+                self.done[key] += old["part"][key]
+            self.worst_oversample = min(self.worst_oversample,
+                                        old["part"]["worst_oversample"] or float("inf"))
+        self.stars_done = int(self.done["n_stars"])  # stars that the pieces on disk hold
+        self.rows: list[dict] = []
+        self.pending = dict.fromkeys(self.done, 0)
+        self.pending_worst = float("inf")
+        self._clock()
+
+    @staticmethod
+    def _settings(meta: dict) -> dict:
+        # through JSON, so that a tuple and a list compare equal
+        return json.loads(json.dumps({k: v for k, v in meta.items() if k not in _FREE_NOTES}))
+
+    def _clock(self) -> None:
+        self.t_part = time.perf_counter()
+
+    def add_star(self, rows: Sequence[dict], capped: bool = False,
+                 oversample_eff: float = float("inf")) -> None:
+        """Add all rows of one star. A piece is written when it is due."""
+        self.rows.extend(rows)
+        self.pending["n_stars"] += 1
+        self.pending["n_rows"] += len(rows)
+        self.pending["n_errors"] += sum(bool(r["error"]) for r in rows)
+        self.pending["n_capped"] += bool(capped)
+        if capped:
+            self.pending_worst = min(self.pending_worst, float(oversample_eff))
+        if (self.pending["n_stars"] >= self.part_stars
+                or time.perf_counter() - self.t_part >= self.part_seconds):
+            self.checkpoint()
+
+    def checkpoint(self) -> None:
+        """Write the stars added so far as one more piece."""
+        if not self.pending["n_stars"]:
+            return
+        self.pending["seconds"] = time.perf_counter() - self.t_part
+        part = self.dir / f"part-{len(self.parts):05d}.parquet"
+        worst = self.pending_worst if self.pending_worst < float("inf") else None
+        note = {**self.pending, "worst_oversample": worst}
+        _write_file(part, self.rows, {**self.meta, "part": note})
+        self.parts.append(part)
+        for key in self.done:
+            self.done[key] += self.pending[key]
+        self.worst_oversample = min(self.worst_oversample, self.pending_worst)
+        self.rows = []
+        self.pending = dict.fromkeys(self.done, 0)
+        self.pending_worst = float("inf")
+        self._clock()
+
+    def close(self, meta: dict | None = None) -> None:
+        """Write the last piece, join all pieces into the one file, remove the folder."""
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        self.checkpoint()
+        tables = [pq.read_table(str(p), schema=schema()) for p in self.parts]
+        table = pa.concat_tables(tables) if tables else schema().empty_table()
+        total = {"n_stars": self.done["n_stars"], "n_capped": self.done["n_capped"],
+                 "total_seconds": self.done["seconds"], "n_parts": len(self.parts)}
+        _write_file(self.path, table, {**self.meta, **total, **(meta or {})})
+        shutil.rmtree(self.dir)
+
+
+def parts_dir(path: str | Path) -> Path:
+    """The folder of the pieces of the candidates file ``path``."""
+    path = Path(path)
+    return path.with_name(path.name + ".parts")
+
+
+def expand_paths(paths) -> list[Path]:
+    """Files as given; a folder (for example ``<out>.parts``) gives its parquet files."""
+    if isinstance(paths, (str, Path)):
+        paths = [paths]
+    out: list[Path] = []
+    for path in map(Path, paths):
+        if path.is_dir():
+            found = sorted(path.glob("*.parquet"))
+            if not found:
+                raise FileNotFoundError(f"no parquet file in the folder {path}")
+            out.extend(found)
+        else:
+            out.append(path)
+    return out
 
 
 def write_candidates(path: str | Path, rows: Sequence[dict], meta: dict | None = None) -> None:
@@ -143,12 +277,13 @@ def read_candidates(paths) -> dict:
     """Read one or more files into a dict of columns (plain lists and arrays).
 
     A column that a file does not have is filled with an empty value. The
-    key ``file_meta`` holds the notes of each file.
+    key ``file_meta`` holds the notes of each file. A folder stands for the
+    parquet files in it, so the pieces of a run that was killed
+    (``<out>.parts``) are read like one file.
     """
     import pyarrow.parquet as pq
 
-    if isinstance(paths, (str, Path)):
-        paths = [paths]
+    paths = expand_paths(paths)
     out: dict = {name: [] for name in schema().names}
     metas = []
     for path in paths:

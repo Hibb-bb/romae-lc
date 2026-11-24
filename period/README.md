@@ -80,6 +80,26 @@ Every method of a star searches the **same grid** (`period.grid.frequency_grid`)
 For a ZTF star (baseline about 2,650 days) this gives about 660,000 frequencies. With all three
 surveys (about 4,700 days) it gives about 1,200,000.
 
+**How fine the grid is in period.** The grid is even in frequency, so its step in period grows
+with the period squared. A grid point is up to half a step from the true peak. As a relative
+period error that is `P x step / 2`, which is `P / (10 x baseline)` with the defaults. For a
+ZTF star (2,650 days) this is 0.0004 % at 0.1 d, 0.1 % at 27 d and 1 % at 265 d. On the test
+split, half a step is more than 0.1 % for 95 stars (all 61 LPV, 31 of 242 ROT, 3 of 19 CEP)
+and more than 1 % for 20 stars (10 LPV, 10 ROT). So candidates on grid points would fail the
+tight tolerances for long periods because of the grid, not because of the method.
+
+For this reason **every candidate is refined**: it is moved to the top of the parabola through
+the peak sample and its two neighbours (`period.peaks.refine_peaks`). This costs nothing and
+moves a candidate by at most half a step. On clean test sines (4-year baseline, periods 120 to
+320 d) the median error fell from 0.6 % to 0.04 % for Lomb-Scargle (nifty-ls, GLS) and PDM, and
+the share within 0.1 % rose from about 10 % to 76 - 93 %. The gain is smaller for conditional
+entropy, string length, SuperSmoother, MHAOV and BLS (median error 0.2 to 0.6 %): their
+statistic is not smooth near the peak. So for the long-period stars, read the 0.1 % column with
+care. `score` prints a "Grid limit" table: for each tolerance, the period above which half a
+step is more than the tolerance, and how many stars of the file have such a period.
+`--no-refine` keeps the candidates on the grid. A finer grid (`--oversample 10`) also helps and
+costs twice the time.
+
 **Why not the default grid of cuPeriod.** For survey cadence it stops near 1 cycle per day. On a
 test sine with a period of 0.537 d its top peak was an alias at 1.088 d. Many of our stars have
 periods below one day, so every method gets the explicit grid.
@@ -125,10 +145,11 @@ name.
 - **Magnitudes**: the wrappers tell cuPeriod that the values are magnitudes. BLS turns them into
   flux itself, so an eclipse is a dip. The other methods do not care.
 - **Scores** are the raw statistic of the tool. For `pdm`, `ce` and `stringlength` a low value is
-  good. The candidates are always ordered best first.
+  good. The candidates are always ordered best first. The score is the value at the grid point
+  of the peak; the period is the refined one (see "How fine the grid is in period").
 - **A method that fails** on a star (for example too few points) writes a row with the error text
   and no candidates, and the run goes on. Such a star counts as a miss.
-- **Seconds** are the periodogram and the peak picking for one star. Before the stars, each
+- **Seconds** are the periodogram, the peak picking and the refinement for one star. Before the stars, each
   method runs once on a small made-up star, so the start-up cost (compiling, plans) is not in
   them. The warm-up seconds are kept in the notes of the file and shown in the timing table.
 
@@ -204,6 +225,18 @@ one row per (star, method):
 Only the first four columns are needed for scoring. Notes about the whole file (the command, the
 settings, the warm-up seconds) are in the parquet metadata under the key `period_meta`, as JSON.
 
+**Pieces of a long run.** `run_baselines` does not keep the rows in memory until the end. It
+writes numbered piece files into the folder `<out>.parts/` (`part-00000.parquet`, ...), one
+after every 100 stars or 10 minutes (`--part-stars`, `--part-minutes`). Each piece is a
+complete candidates file. When the run ends, the pieces are joined into `<out>` and the folder
+is removed. If the run is killed:
+
+- the pieces stay, and at most the last 10 minutes are lost;
+- `python -m period.score <out>.parts` scores what is there (a folder stands for its files);
+- the same command with the same `--out` goes on after the last piece (it prints `RESUME`).
+  The settings must be the same; if not, the run stops and says which differ. `--fresh` throws
+  the old pieces away.
+
 To write such a file from other code (pyarrow and numpy are enough):
 
 ```python
@@ -223,7 +256,7 @@ Run everything from the repo root.
 cd /projects/bfrf/hibb/romae-lc
 export OPENBLAS_NUM_THREADS=8 OMP_NUM_THREADS=8 NUMBA_NUM_THREADS=8
 
-# the tests (about 5 seconds)
+# the tests (about 10 seconds)
 period/.venv/bin/python -m pytest period/tests -q
 
 # 20 test stars, ZTF, the fast methods (under a minute)
@@ -234,21 +267,22 @@ period/.venv/bin/python -m period.score period/results/try.parquet
 
 `run_baselines` flags: `--root`, `--split` (default test), `--surveys`, `--methods`, `--k`
 (default 10), `--p-min`, `--p-max`, `--oversample`, `--max-freq`, `--max-stars`, `--backend`,
-`--nifty-backend`, `--shard I/N`, `--out`. The default root is the three-survey data
+`--nifty-backend`, `--shard I/N`, `--out`, `--no-refine`, `--part-stars`, `--part-minutes`,
+`--fresh`. The run prints the hours that are left at the current rate. The default root is the three-survey data
 `/projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2`.
 
 `score` takes one or more files and prints: recall at k per method (one block per tolerance), the
-same per class, how the first candidate relates to the true period, and the timing (median and
-mean seconds per star, stars per second). `--fold` adds the fold table (it reads the light
+same per class, how the first candidate relates to the true period, the timing (median and
+mean seconds per star, stars per second), and the grid limit. `--fold` adds the fold table (it reads the light
 curves again). `--out FILE.json` writes all tables.
 
 **As a job** (one GPU):
 
 ```bash
 mkdir -p period/logs
-sbatch period/jobs/baselines.sh                               # all methods, every band, test split
-SURVEYS="ZTF" METHODS=fast sbatch period/jobs/baselines.sh
-sbatch --array=0-7 period/jobs/baselines.sh                   # 8 jobs, one eighth of the stars each
+sbatch period/jobs/baselines.sh                               # fast methods, every band, test split
+SURVEYS="ZTF" sbatch period/jobs/baselines.sh
+METHODS=all sbatch --array=0-7 period/jobs/baselines.sh       # all methods; 8 jobs, one eighth of the stars each
 # after a job array, score the shards together:
 period/.venv/bin/python -m period.score period/results/baselines_test_all_shard*of8.parquet
 ```
@@ -258,7 +292,18 @@ are environment variables: `SURVEYS`, `METHODS`, `MAX_STARS`, `BACKEND`, `SHARD`
 `ROOT`, `K`, `OUT`, `RUN_ARGS`, `SCORE_ARGS`; see the top of the script). Logs go to
 `period/logs/`, results to `period/results/`. Both folders are not in git.
 
+**A job that hits the time limit** (12 hours) keeps its rows in `<out>.parts/`. Submit the same
+job again and it goes on from there.
+
+**The default job is the fast methods**, because all methods on the CPU do not fit in one job:
+about 29 s per star with 16 threads and every band, so about **41 hours** for the 5,133 test
+stars. The fast methods need about 2 s per star on ZTF bands (about 3 hours for the test split).
+If the cuPeriod methods run on the CPU (`BACKEND=cpu`, or the GPU check failed) and `METHODS`
+has slow methods, the job **stops at once** and says what to do, unless it is an array job, or
+`SHARD` or `MAX_STARS` is set, or `FORCE=1`. The speed on the GPU is not known yet, so for the
+first GPU run with `METHODS=all` use an array too, or look at the "h left" line in the log.
+
 **Cost on the CPU** (8 threads, ZTF stars, about 600 points in the best band, 660,000
 frequencies): nifty-ls 0.04 s per star, GLS 0.08 s, PDM and conditional entropy 0.15 s, BLS 0.3 s,
-string length 0.5 s, MHAOV 0.8 s, SuperSmoother 3 s. All methods together take about 15 to 20
-seconds per star.
+string length 0.5 s, MHAOV 0.8 s, SuperSmoother 3 s. All 18 methods together take about 15 to
+20 seconds per star on ZTF bands, and about 29 seconds with every band and 16 threads.

@@ -7,7 +7,7 @@ import pytest
 
 from period import metrics
 from period.grid import frequency_grid, log_period_grid
-from period.peaks import pick_peaks
+from period.peaks import pick_peaks, refine_peaks
 
 from .conftest import make_bands
 
@@ -143,6 +143,28 @@ def test_peak_picker_minimum_distance():
     floor = pick_peaks(f, power, 2, baseline=1000.0, min_rel=0.0, min_rayleigh=3.0)
     assert np.allclose(np.sort(f[floor]), [1.5, 1.7], atol=1e-4)     # closer than 3 / baseline
     assert pick_peaks(f, np.full_like(f, np.nan), 3).size == 0
+
+
+def test_refine_peaks_parabola():
+    f = np.linspace(1.0, 2.0, 11)                       # step 0.1
+    power = 3.0 - (f - 1.537) ** 2                      # a parabola: the top is found exactly
+    i = int(np.argmax(power))
+    assert np.isclose(refine_peaks(f, power, [i])[0], 1.537)
+    assert np.isclose(refine_peaks(f, -power, [i])[0], 1.537)       # a minimum works too
+    uneven = np.array([1.0, 1.2, 1.5, 1.6, 1.9, 2.0])               # any spacing
+    assert np.isclose(refine_peaks(uneven, 3.0 - (uneven - 1.537) ** 2, [2])[0], 1.537)
+    # kept on the grid: an end of the grid, a NaN neighbour, a sample that is not the top
+    bad = power.copy()
+    bad[i + 1] = np.nan
+    assert refine_peaks(f, power, [0, 10]).tolist() == [1.0, 2.0]
+    assert refine_peaks(f, bad, [i])[0] == f[i]
+    assert refine_peaks(f, power, [i - 2])[0] == f[i - 2]
+    assert refine_peaks(f, power, []).size == 0
+    # never more than half a step away
+    rng = np.random.default_rng(0)
+    noise = rng.normal(size=2000)
+    idx = pick_peaks(np.arange(2000.0), noise, 50, min_rel=0.0)
+    assert np.all(np.abs(refine_peaks(np.arange(2000.0), noise, idx) - idx) <= 0.5 + 1e-12)
 
 
 def test_grid_rule_and_cap():

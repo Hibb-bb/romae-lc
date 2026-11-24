@@ -39,7 +39,12 @@ Peaks: cuPeriod methods use cuPeriod's own picker (``best_periods``: local
 maxima at least 3 Rayleigh widths apart). nifty-ls has none, so it uses
 :func:`period.peaks.pick_peaks`.
 
-Seconds: the periodogram and the peak picking. Building the grid array is
+Refinement: the pickers return grid points. Each candidate is then moved to
+the top of the parabola through the peak sample and its two neighbours
+(:func:`period.peaks.refine_peaks`), so a candidate is not tied to the grid.
+The score stays the value at the grid point. ``refine=False`` turns this off.
+
+Seconds: the periodogram, the peak picking and the refinement. Building the grid array is
 not counted (it is shared by all methods of a star).
 """
 
@@ -53,7 +58,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from period.grid import FreqGrid
-from period.peaks import pick_peaks
+from period.peaks import pick_peaks, refine_peaks
 
 MIN_POINTS = 10  # fewer points in a band: the band is not used
 
@@ -146,7 +151,7 @@ def _grid_size(grid) -> int:
     return grid.n if _is_freq_grid(grid) else int(np.size(grid))
 
 
-def _run_cuperiod(name: str, bands: dict, grid, k: int, backend: str) -> Result:
+def _run_cuperiod(name: str, bands: dict, grid, k: int, backend: str, refine: bool = True) -> Result:
     import cuperiod as cup
 
     cup_name, multi = _CUPERIOD[name]
@@ -171,10 +176,17 @@ def _run_cuperiod(name: str, bands: dict, grid, k: int, backend: str) -> Result:
     start = time.perf_counter()
     pg = cup.periodogram(data, method=cup_name, backend=backend, grid=spec)
     peaks = pg.best_periods(k)
+    freqs = np.array([p.frequency for p in peaks], dtype=np.float64)
+    if refine and freqs.size:
+        # The peaks are grid samples: find them again in the (sorted) grid.
+        grid_f = np.asarray(pg.frequency, dtype=np.float64)
+        idx = np.clip(np.searchsorted(grid_f, freqs), 1, grid_f.size - 1)
+        idx = np.where(np.abs(grid_f[idx - 1] - freqs) < np.abs(grid_f[idx] - freqs), idx - 1, idx)
+        freqs = refine_peaks(grid_f, np.asarray(pg.power, dtype=np.float64), idx)
     seconds = time.perf_counter() - start
     return Result(
         method=name,
-        periods=np.array([p.period for p in peaks], dtype=np.float64),
+        periods=1.0 / freqs,
         scores=np.array([p.power for p in peaks], dtype=np.float64),
         seconds=seconds,
         band="+".join(names),
@@ -192,7 +204,7 @@ def nifty_backend(backend: str, nterms: int = 1) -> str:
     return base if nterms == 1 else base + "_chi2"
 
 
-def _run_nifty(name: str, bands: dict, grid, k: int, backend: str) -> Result:
+def _run_nifty(name: str, bands: dict, grid, k: int, backend: str, refine: bool = True) -> Result:
     import nifty_ls
 
     if not _is_freq_grid(grid):
@@ -230,10 +242,11 @@ def _run_nifty(name: str, bands: dict, grid, k: int, backend: str) -> Result:
     total = total / weight_sum if weight_sum > 0 else total
     freq = grid.frequency
     idx = pick_peaks(freq, total, k, baseline=grid.baseline)
+    peak_f = refine_peaks(freq, total, idx) if refine else freq[idx]
     seconds = time.perf_counter() - start
     return Result(
         method=name,
-        periods=1.0 / freq[idx],
+        periods=1.0 / peak_f,
         scores=total[idx],
         seconds=seconds,
         band="+".join(names),
@@ -243,7 +256,9 @@ def _run_nifty(name: str, bands: dict, grid, k: int, backend: str) -> Result:
     )
 
 
-def run_method(name: str, bands: dict, grid, k: int = 10, backend: str = "cpu") -> Result:
+def run_method(
+    name: str, bands: dict, grid, k: int = 10, backend: str = "cpu", refine: bool = True
+) -> Result:
     """Run one baseline on one star. A failure is recorded, not raised.
 
     Args:
@@ -253,6 +268,8 @@ def run_method(name: str, bands: dict, grid, k: int = 10, backend: str = "cpu") 
             of periods in days (cuPeriod methods only).
         k: The number of candidate periods wanted.
         backend: ``"cpu"`` or ``"gpu"``.
+        refine: Move each candidate off the grid with a parabola through the
+            peak (see :func:`period.peaks.refine_peaks`).
     """
     if name not in METHODS:
         raise KeyError(f"unknown method {name!r}; choose from {', '.join(METHODS)}")
@@ -261,8 +278,8 @@ def run_method(name: str, bands: dict, grid, k: int = 10, backend: str = "cpu") 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             if name in _NIFTY:
-                return _run_nifty(name, bands, grid, k, backend)
-            return _run_cuperiod(name, bands, grid, k, backend)
+                return _run_nifty(name, bands, grid, k, backend, refine)
+            return _run_cuperiod(name, bands, grid, k, backend, refine)
     except Exception as exc:  # the run goes on with the next star
         return Result(
             method=name,
