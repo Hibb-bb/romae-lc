@@ -1,0 +1,20 @@
+# enc_lt2: enc_lt1 (tied target) with the views of enc_le2, without the star-level term and the thin views.
+# How it differs from enc_lt1:
+# - The 2 global views keep 80 % of the window's points (enc_lt1: 15 %). The spectral aux loss reads the
+#   global views, so the spectral layer now trains on dense windows. enc_le2 had these views and its spectral
+#   peak was better than enc_le1's (0.845 against 0.828 within 10 % of the table period).
+# - 2 local views: a 60 to 200 day stretch with about half of the window's points. Only they predict.
+# - Batch 160 and 53,600 steps, as enc_le2 (dense views need more GPU memory per star; still 200 epochs).
+extends = "enc_lt1.toml"
+wandb_group = "lejepa"
+
+[views]
+views = [2, 2]          # global, local
+view_keep_global = 0.8
+view_keep = 0.5
+local_span = [60.0, 200.0]  # days
+views_predict = "local"
+
+[train]
+batch_size = 160
+steps = 53600
