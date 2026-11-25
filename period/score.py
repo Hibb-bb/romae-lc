@@ -262,7 +262,8 @@ def limit_rows(table, limits: dict, tol: float, ks, key: str = "n_min") -> tuple
 
     ``limits``: ``{(gaia_id, n_obs): dict(n, n_min, ...)}`` from
     :func:`period.reference.detection_limits`. ``key``: which limit
-    (``n_min`` or ``n_min_finite``). Returns ``(recall rows, count
+    (``n_min`` or ``n_min_finite``: sigma is the reported error; with the
+    ending ``_resid``: sigma is the scatter of the fit residuals). Returns ``(recall rows, count
     rows)``: recall per (side, method) with the chance row of each side, and
     per N how many (star, N) rows are below the limit, at or above it, or
     have no limit (too few points for the fit).
@@ -394,18 +395,35 @@ def sparse_report(table, args, result: dict) -> None:
             "fap": args.fap, "tol": args.class_tol,
             "rows": [{"gaia_id": g, "n_obs": lab, **v} for (g, lab), v in limits.items()],
         }
-        print(f"\nClassical detection limit, FAP = {args.fap:g}. A and sigma come from a sinusoid fit at the "
+        per_star = {g: v for (g, _), v in limits.items()}.values()
+        ratio = np.array([v["sigma_resid"] / v["sigma_err"] for v in per_star
+                          if np.isfinite(v["sigma_resid"]) and v["sigma_err"] > 0])
+        if ratio.size:
+            result["detection_limit"]["sigma_resid_over_err"] = {
+                "stars": int(ratio.size), "median": float(np.median(ratio)), "min": float(ratio.min()),
+                "max": float(ratio.max())}
+        print(f"\nClassical detection limit, FAP = {args.fap:g}. The amplitude A comes from a sinusoid fit at the "
               "catalogue period (or half of it) to the largest row of the star. Both forms assume a "
               "sinusoid in white noise: a guide, not a hard bound.")
+        print("The limit is given for two noise values. (1) sigma = the median reported error of the points: "
+              "the main one. (2) sigma = the scatter of the residuals of the sinusoid fit. For a star that is "
+              "not a sinusoid the residuals still hold signal, so (2) is larger, the limit is larger, and more "
+              "rows count as below it. Quote (1); (2) shows how much the choice matters.")
+        if ratio.size:
+            print(f"Residual scatter / reported error, {ratio.size} stars: median {np.median(ratio):.2f}, "
+                  f"from {ratio.min():.2f} to {ratio.max():.2f}.")
         forms = (("n_min", "N_min = 4 ln(M / FAP) (sigma / A)^2  (many points)"),
                  ("n_min_finite", "N_min = 3 + 2 ln(M / FAP) / ln(1 + A^2 / (2 sigma^2))  (also right for few points)"))
-        for key, text in forms:
-            recall, count = limit_rows(table, limits, args.class_tol, args.ks, key)
-            result["detection_limit"][key] = {"formula": text, "recall": recall, "counts": count}
-            print(f"\n{text}\nHow many (star, N) rows are below the limit:")
-            print(metrics.format_table(count, digits=1))
-            print(f"Recall below and above this limit, tolerance {args.class_tol:.1%}")
-            print(metrics.format_table(recall, ["rows"] + keep[1:]))
+        noises = (("", "sigma = the reported error"), ("_resid", "sigma = the scatter of the fit residuals"))
+        for end, noise in noises:
+            for form, text in forms:
+                key = form + end
+                recall, count = limit_rows(table, limits, args.class_tol, args.ks, key)
+                result["detection_limit"][key] = {"formula": text, "sigma": noise, "recall": recall, "counts": count}
+                print(f"\n{text}, {noise}\nHow many (star, N) rows are below the limit:")
+                print(metrics.format_table(count, digits=1))
+                print(f"Recall below and above this limit, tolerance {args.class_tol:.1%}")
+                print(metrics.format_table(recall, ["rows"] + keep[1:]))
     else:
         print("\n(no --points file given: the detection-limit table is skipped)")
 

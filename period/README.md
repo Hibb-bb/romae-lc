@@ -408,8 +408,19 @@ how many points Lomb-Scargle would need:
 - `A`: the amplitude of the star's signal. A sinusoid with one offset per band is fitted at the
   catalogue period and at half of it (an eclipsing binary has its sinusoid at P / 2). The
   larger amplitude counts. The part that noise alone would give (4 sigma^2 / N) is taken off.
-- `sigma`: the noise: the robust scatter of the residuals of that fit.
-- A and sigma are measured once per star, on its largest row (`all`), and used for every N.
+- `sigma`: the noise. It is worked out in two ways, and every limit table is printed for both:
+  1. **the median reported error** of the points (`mag_err`). This is the main one: quote it.
+  2. the robust scatter of the residuals of the sinusoid fit. A star that is not a sinusoid
+     (an eclipsing binary, a sawtooth) leaves signal in the residuals. Then this sigma is too
+     large, N_min is too large, and more rows count as "below the limit". That would make a
+     method that does well below the limit look better than it is. On the other hand, it is
+     the right value where the reported errors are too small. So (2) is a second line that
+     shows how much the choice matters, not the headline.
+  `score` also prints the ratio of the two (residual scatter / reported error) over the stars.
+  On 20 ZTF test stars it was between 1.2 and 11 (median 1.9). There, 0 and 5 of 80 rows were
+  below the limit with the reported error (first and second form), 6 and 14 with the residual
+  scatter.
+- A and both sigmas are measured once per star, on its largest row (`all`), and used for every N.
 - `M`: the number of independent frequencies, baseline x frequency range. About 12,500 for 250
   days and periods from 0.02 d. `FAP = 0.01` (`--fap`). So `4 ln(M / FAP)` is about 56.
 
@@ -425,8 +436,10 @@ form without the shortcut is
     N_min = 3 + 2 ln(M / FAP) / ln(1 + A^2 / (2 sigma^2))
 
 For a weak signal the two agree. For a strong one the second is larger: with A = 4 sigma the
-first says 4 points and the second says 16. `score` prints both: per N how many rows are below
-the limit, and the recall of every method on the rows with N < N_min and with N >= N_min.
+first says 4 points and the second says 16. `score` prints both forms, each for both sigmas
+(four blocks): per N how many rows are below the limit, and the recall of every method on the
+rows with N < N_min and with N >= N_min. In the JSON they are `detection_limit.n_min`,
+`.n_min_finite` (reported error) and `.n_min_resid`, `.n_min_finite_resid` (residual scatter).
 
 What both assume: a sinusoid, white noise of one size, no strong aliases. A real star breaks
 all three a little, and a sharp eclipse has less sinusoid power than its depth suggests. **It
@@ -457,8 +470,12 @@ mkdir -p period/logs
 sbatch period/jobs/points.sh
 ```
 
-Both take `SURVEYS` (default `ZTF`), `SPLIT` (default `test`) and `MAX_STARS`; these give the
-file names, so use the same values for both. Job 2 scores every
+Both take `SURVEYS` (default `ZTF`), `SPLIT` (default `test`), `MAX_STARS` and `LABEL`; these
+give the file names, so use the same values for both. Job 1 reads a points file that is there
+and does not make it again. It **stops** when that file was made with other settings (another
+data root, N list, window, seed): the file name does not hold these. Give such a run its own
+files with `LABEL` (for example `LABEL=min2` with `DATA=.../ZTF-ATLAS-ASASSN-min2`), or make
+the points again with `ARGS="--fresh"` and then run every model and job 2 again. Job 2 scores every
 `experiments/results/period_windows/model_*_SPLIT_SURVEYS.parquet` that is there, and writes
 `period/results/classical_SPLIT_SURVEYS.parquet` and `period/results/sparse_SPLIT_SURVEYS.json`
 and `.png`. More settings are at the top of the two scripts.

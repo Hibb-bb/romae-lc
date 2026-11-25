@@ -296,22 +296,33 @@ def n_min_finite(amp: float, sigma: float, m: float, fap: float = FAP) -> float:
 def sinusoid_fit(bands: dict, period: float) -> dict:
     """Fit one sinusoid of period ``period`` and one offset per band (weighted least squares).
 
-    Returns ``amp`` (the amplitude, with the part that noise alone would
-    give taken off: ``A^2 - 4 sigma^2 / N``, not below 0), ``amp_raw``,
-    ``sigma`` (the robust scatter of the residuals, 1.4826 x MAD, scaled for
-    the fitted parameters), ``err`` (the median reported error) and ``n``.
-    All NaN when there are too few points.
+    Returns two noise values and the amplitude that goes with each:
+
+    - ``sigma_err``: the median reported error of the points. This is the
+      photometric noise, the sigma of the formula.
+    - ``sigma_resid``: the robust scatter of the residuals of the fit
+      (1.4826 x MAD, scaled for the fitted parameters). For a star that is
+      not a sinusoid (an eclipsing binary, a sawtooth) the residuals still
+      hold signal, so this value is too large for such a star. It is right
+      when the reported errors are too small.
+    - ``amp_raw``: the fitted amplitude. ``amp_err`` and ``amp_resid``: the
+      same with the part that noise alone would give taken off
+      (``A^2 - 4 sigma^2 / N``, not below 0), for each sigma.
+    - ``n``: the number of points.
+
+    The amplitudes and ``sigma_resid`` are NaN when there are too few points.
     """
     names = [b for b in bands if bands[b][0].size]
     nan = float("nan")
-    out = {"amp": nan, "amp_raw": nan, "sigma": nan, "err": nan, "n": 0}
+    out = {"amp_raw": nan, "amp_err": nan, "amp_resid": nan, "sigma_err": nan, "sigma_resid": nan, "n": 0}
     if not names or not (np.isfinite(period) and period > 0):
         return out
     t = np.concatenate([bands[b][0] for b in names])
     y = np.concatenate([bands[b][1] for b in names])
     e = np.concatenate([bands[b][2] for b in names])
     n, n_par = t.size, len(names) + 2
-    out.update(n=int(n), err=float(np.median(e)))
+    err = float(np.median(e))
+    out.update(n=int(n), sigma_err=err)
     if n < n_par + 3:
         return out
     arg = 2.0 * np.pi * (t - t.min()) / period
@@ -328,34 +339,51 @@ def sinusoid_fit(bands: dict, period: float) -> dict:
     resid = y - design @ coef
     sigma = 1.4826 * float(np.median(np.abs(resid - np.median(resid)))) * math.sqrt(n / (n - n_par))
     amp_raw = float(np.hypot(coef[0], coef[1]))
-    amp = math.sqrt(max(amp_raw**2 - 4.0 * sigma**2 / n, 0.0))
-    out.update(amp=amp, amp_raw=amp_raw, sigma=sigma)
+    out.update(amp_raw=amp_raw, sigma_resid=sigma,
+               amp_resid=math.sqrt(max(amp_raw**2 - 4.0 * sigma**2 / n, 0.0)),
+               amp_err=math.sqrt(max(amp_raw**2 - 4.0 * err**2 / n, 0.0)) if np.isfinite(err) else nan)
     return out
 
 
 def signal_and_noise(bands: dict, period: float, harmonics: Sequence[int] = HARMONICS) -> dict:
-    """The amplitude A and the noise sigma of a star, from a sinusoid fit at the catalogue period.
+    """The amplitude and the two noise values of a star, from a sinusoid fit at the catalogue period.
 
     The fit is done at ``period / h`` for every ``h`` of ``harmonics`` and the
-    one with the largest amplitude is kept (key ``harmonic``).
+    one with the largest fitted amplitude is kept (key ``harmonic``).
     """
     best = None
     for h in harmonics:
         fit = sinusoid_fit(bands, period / h)
         fit["harmonic"] = int(h)
-        if best is None or (np.isfinite(fit["amp"]) and not fit["amp"] <= best["amp"]):
+        if best is None or (np.isfinite(fit["amp_raw"]) and not fit["amp_raw"] <= best["amp_raw"]):
             best = fit
     return best
 
 
+#: The two noise values of the limit: the name, and the ending of the keys.
+#: The reported error is the main one.
+NOISES = (("err", ""), ("resid", "_resid"))
+
+
 def detection_limits(rows, p_min: float = 0.02, p_max: float = 500.0, fap: float = FAP,
                      harmonics: Sequence[int] = HARMONICS) -> dict:
-    """N_min for every row of a points file.
+    """N_min for every row of a points file, for two noise values.
 
-    A and sigma are measured ONCE per star, on its row with the most points
-    (usually "all"), and used for every N of the star. Only M changes with
-    the row (its own baseline). Returns ``{(gaia_id, n_obs): dict(n, n_min,
-    n_min_finite, amp, sigma, m, harmonic)}``.
+    The amplitude and the noise are measured ONCE per star, on its row with
+    the most points (usually "all"), and used for every N of the star. Only M
+    changes with the row (its own baseline).
+
+    The limit is worked out twice (see :func:`sinusoid_fit`):
+
+    - ``n_min``, ``n_min_finite``: sigma is the median reported error. This
+      is the main form.
+    - ``n_min_resid``, ``n_min_finite_resid``: sigma is the scatter of the
+      residuals of the sinusoid fit. It is larger for stars that are not
+      sinusoids, so it gives a larger limit and puts more rows below it.
+
+    Returns ``{(gaia_id, n_obs): dict(n, m, harmonic, amp_raw, amp_err,
+    amp_resid, sigma_err, sigma_resid, n_min, n_min_finite, n_min_resid,
+    n_min_finite_resid)}``.
     """
     largest: dict = {}
     for row in rows:
@@ -366,9 +394,10 @@ def detection_limits(rows, p_min: float = 0.02, p_max: float = 500.0, fap: float
     for row in rows:
         fit = fits[row.gaia_id]
         m = n_independent(row.baseline, p_min, p_max) if row.baseline > 0 else float("nan")
-        out[(row.gaia_id, row.n_obs)] = {
-            "n": row.n_points, "n_min": n_min(fit["amp"], fit["sigma"], m, fap),
-            "n_min_finite": n_min_finite(fit["amp"], fit["sigma"], m, fap),
-            "amp": fit["amp"], "sigma": fit["sigma"], "m": m, "harmonic": fit["harmonic"],
-        }
+        one = {"n": row.n_points, "m": m, "harmonic": fit["harmonic"], "amp_raw": fit["amp_raw"]}
+        for noise, end in NOISES:
+            amp, sigma = fit["amp_" + noise], fit["sigma_" + noise]
+            one.update({"amp_" + noise: amp, "sigma_" + noise: sigma, "n_min" + end: n_min(amp, sigma, m, fap),
+                        "n_min_finite" + end: n_min_finite(amp, sigma, m, fap)})
+        out[(row.gaia_id, row.n_obs)] = one
     return out

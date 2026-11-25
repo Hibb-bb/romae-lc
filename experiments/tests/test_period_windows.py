@@ -182,6 +182,11 @@ def test_points_file_is_reused_and_checked(runs, tmp_path, capsys):
     with pytest.raises(SystemExit):  # other settings under the default name
         pw.main(["--ckpts", str(runs["toy_a"]["ckpt"]), "--out-dir", str(res), "--surveys", "ZTF", "--window", "100", "--ns", "8", "--device", "cpu"])
     capsys.readouterr()
+    # a file named by hand with other settings (here the window and the N list): --strict-points stops
+    with pytest.raises(SystemExit):
+        pw.main(["--ckpts", str(runs["toy_b"]["ckpt"]), "--points", runs["toy_a"]["points"], "--strict-points", "--out-dir", str(tmp_path), "--device", "cpu"])
+    err = capsys.readouterr().err
+    assert "other settings" in err and "window" in err and not list(tmp_path.glob("model_*"))
     # the same file named by hand, with the second checkpoint: read, not made again
     files = pw.main(["--ckpts", str(runs["toy_b"]["ckpt"]), "--points", runs["toy_a"]["points"], "--out-dir", str(tmp_path), "--device", "cpu", "--k", "5", "--batch-size", "7"])
     assert "read " in capsys.readouterr().out and files[0] == runs["toy_a"]["points"]

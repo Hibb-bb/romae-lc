@@ -199,15 +199,25 @@ def test_n_min_formulas():
 def test_sinusoid_fit_and_limits_per_star(points_file):
     rows, _ = read_points(points_file)
     fit = reference.sinusoid_fit(rows[3].bands, 0.737)  # the clean sine, 200 points: amplitude 0.3, noise 0.02
-    assert fit["amp"] == pytest.approx(0.3, rel=0.03) and fit["sigma"] == pytest.approx(0.02, rel=0.3) and fit["n"] == 200
-    assert math.isnan(reference.sinusoid_fit({"g": tuple(np.arange(4.0) for _ in range(3))}, 1.0)["amp"])  # too few points
+    assert fit["amp_err"] == pytest.approx(0.3, rel=0.03) and fit["amp_resid"] == pytest.approx(0.3, rel=0.03) and fit["n"] == 200
+    assert fit["sigma_err"] == pytest.approx(0.02) and fit["sigma_resid"] == pytest.approx(0.02, rel=0.3)
+    few = reference.sinusoid_fit({"g": tuple(np.arange(4.0) + 1 for _ in range(3))}, 1.0)  # too few points
+    assert math.isnan(few["amp_err"]) and math.isnan(few["sigma_resid"]) and few["sigma_err"] == 2.5
     limits = reference.detection_limits(rows)
     assert len(limits) == len(rows)
-    # A and sigma are those of the largest row, for every N of the star
-    assert len({(limits[("1", n)]["amp"], limits[("1", n)]["sigma"]) for n in NS}) == 1
+    # the amplitude and both noise values are those of the largest row, for every N of the star
+    assert len({tuple(limits[("1", n)][k] for k in ("amp_err", "amp_resid", "sigma_err", "sigma_resid")) for n in NS}) == 1
     assert limits[("1", "all")]["n_min"] < 2 and limits[("1", "16")]["n"] == 16
     assert limits[("4", "all")]["n_min"] > 200  # the star buried in noise needs far more points than it has
+    assert limits[("4", "all")]["n_min_resid"] > 200
     assert limits[("2", "all")]["harmonic"] == 2  # the eclipsing star has its sinusoid at half the period
+    # a sine: the residuals are the noise, so the two limits agree
+    one = limits[("1", "all")]
+    assert one["sigma_err"] == pytest.approx(0.02) and one["n_min_resid"] == pytest.approx(one["n_min"], rel=0.6)
+    # an eclipse is not a sinusoid: its residuals hold signal, so the residual form asks for far more points
+    ecl = limits[("2", "all")]
+    assert ecl["sigma_err"] == pytest.approx(0.02) and ecl["sigma_resid"] > 2 * ecl["sigma_err"]
+    assert ecl["n_min_resid"] > 4 * ecl["n_min"] and ecl["n_min_finite_resid"] > ecl["n_min_finite"]
 
 
 def test_lomb_scargle_finds_a_sine_above_n_min_and_not_far_below():
@@ -280,7 +290,13 @@ def test_run_points_and_the_tables_by_n(points_file, tmp_path, capsys):
     assert {r["class"] for r in per_class} == {"RR", "ECL", "ROT"} and get("all", "ls_double", "strict@1", [r for r in per_class if r["class"] == "ECL"]) == 1.0
     lim = res["detection_limit"]
     assert len(lim["rows"]) == len(STARS) * len(NS)
-    for key in ("n_min", "n_min_finite"):
+    assert "sigma = the reported error" in text and "sigma = the scatter of the fit residuals" in text
+    assert lim["sigma_resid_over_err"]["stars"] == len(STARS) and lim["sigma_resid_over_err"]["max"] > 2
+    for end in ("", "_resid"):  # never fewer rows below the limit with the larger noise
+        assert lim["n_min_finite" + end]["counts"][-1]["below"] >= lim["n_min" + end]["counts"][-1]["below"]
+    for form in ("n_min", "n_min_finite"):
+        assert lim[form + "_resid"]["counts"][-1]["below"] >= lim[form]["counts"][-1]["below"]
+    for key in ("n_min", "n_min_finite", "n_min_resid", "n_min_finite_resid"):
         counts = {r["N"]: r for r in lim[key]["counts"]}
         assert counts["(every N)"]["rows"] == 16 and counts["all"]["below"] == 1  # the star buried in noise
         assert counts["16"]["below"] + counts["16"]["at_or_above"] + counts["16"]["no_limit"] == 4

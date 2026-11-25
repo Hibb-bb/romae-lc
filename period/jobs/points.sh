@@ -27,7 +27,7 @@
 # the CPU. A job that is killed keeps its rows; submit it again and it goes on.
 #
 # Settings (environment):
-#   SURVEYS, SPLIT, MAX_STARS   as for experiments/jobs/period_windows.sh (they give the file names)
+#   SURVEYS, SPLIT, MAX_STARS, LABEL   as for experiments/jobs/period_windows.sh (they give the file names)
 #   POINTS      the points file (default: the name above)
 #   MODELS      candidates files of the model, with spaces (default: every model_*_SPLIT_SURVEYS.parquet)
 #   METHODS     comma list (default: nifty_ls,nifty_ls_n2,mhaov,pdm,ce,bls,ls_double,prior,prior_class)
@@ -44,6 +44,7 @@ SURVEYS=${SURVEYS:-ZTF}
 SPLIT=${SPLIT:-test}
 TAG=$(echo "$SURVEYS" | tr ' ' '-')
 [ -n "${MAX_STARS:-}" ] && TAG=${TAG}_stars$MAX_STARS
+[ -n "${LABEL:-}" ] && TAG=${TAG}_$LABEL
 DIR=experiments/results/period_windows
 POINTS=${POINTS:-$DIR/points_${SPLIT}_${TAG}.parquet}
 OUT=period/results/classical_${SPLIT}_${TAG}.parquet

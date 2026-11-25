@@ -597,6 +597,9 @@ classical tools fail?
 - **The detection limit.** For each row, the number of points Lomb-Scargle needs to see a
   sinusoid of the star's amplitude above the noise: `N_min = 4 ln(M / FAP) (sigma / A)^2`. The
   tables give the recall of every method below and above it. It is a guide, not a hard bound.
+  The noise `sigma` is the median reported error (the main tables). A second set of tables
+  uses the scatter around the fitted sinusoid; it is larger for eclipsing binaries and puts
+  more rows below the limit, so do not quote it alone.
 - **How to run.** Two jobs, in this order (the second needs the files of the first):
 
 ```bash
@@ -607,7 +610,9 @@ sbatch period/jobs/points.sh                                                  # 
 The first writes `experiments/results/period_windows/points_test_ZTF.parquet` and one
 `model_RUN_test_ZTF.parquet` per run. The second writes `period/results/classical_test_ZTF.parquet`
 and the tables and the figure `period/results/sparse_test_ZTF.json` and `.png`. For another
-survey set `SURVEYS` (and `DATA`) for both jobs. The details, the formulas and a small try on
+survey set `SURVEYS` (and `DATA`) for both jobs. The first job stops when the points file with
+that name was made with other settings (another data root, N list, seed); set `LABEL` for both
+jobs to give such a run its own files. The details, the formulas and a small try on
 the login node are in [`period/README.md`](period/README.md), section "Sparse test".
 
 ## Credits

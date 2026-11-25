@@ -19,6 +19,11 @@
 #   points_SPLIT_SURVEYS.parquet        the chosen points of every (star, N), raw units
 #   model_RUN_SPLIT_SURVEYS.parquet     the candidate periods of every run on exactly these points
 # A points file that is there is read, not made again, so every run gets the same points.
+# The file name holds only SPLIT, SURVEYS, MAX_STARS and LABEL. If the file was made with other
+# settings (another DATA, NS, window, seed, ...), the job STOPS and says what differs. Then
+# give the new settings their own files with LABEL (use the same LABEL for period/jobs/points.sh),
+# or set ARGS="--fresh" to make the points again (then every model file and the classical
+# file with this name are out of date and must be made again).
 # Then run the classical tools and the tables on the same points:
 #   sbatch period/jobs/points.sh        (see the top of that script)
 #
@@ -30,6 +35,7 @@
 #   NORM        points or pooled (default points; see the top of experiments/eval/period_windows.py)
 #   MAX_STARS   use only the first stars (a quick try). The files then get the tag "_starsN".
 #   ARGS        extra flags for experiments.eval.period_windows (for example "--k 20", "--fresh")
+#   LABEL       an extra word in the file names, for example LABEL=min2 for another data root
 #   VENV        the python environment (default .venv; without a .venv folder, /projects/bfrf/hibb/romae-lc/.venv)
 export OMP_NUM_THREADS=8 PYTHONUNBUFFERED=1 HF_DATASETS_DISABLE_PROGRESS_BARS=1
 [ -d .venv ] || VENV=${VENV:-/projects/bfrf/hibb/romae-lc/.venv}
@@ -48,9 +54,10 @@ SURVEYS=${SURVEYS:-ZTF}
 SPLIT=${SPLIT:-test}
 TAG=$(echo "$SURVEYS" | tr ' ' '-')
 [ -n "${MAX_STARS:-}" ] && TAG=${TAG}_stars$MAX_STARS
+[ -n "${LABEL:-}" ] && TAG=${TAG}_$LABEL
 OUT=experiments/results/period_windows
 args=(--ckpts "${ckpts[@]}" --surveys $SURVEYS --split "$SPLIT" --norm "${NORM:-points}"
-      --out-dir "$OUT" --points "$OUT/points_${SPLIT}_${TAG}.parquet")
+      --out-dir "$OUT" --points "$OUT/points_${SPLIT}_${TAG}.parquet" --strict-points)
 [ -n "${DATA:-}" ] && args+=(--data "$DATA")
 [ -n "${NS:-}" ] && args+=(--ns $NS)
 [ -n "${MAX_STARS:-}" ] && args+=(--max-stars "$MAX_STARS")

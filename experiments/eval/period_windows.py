@@ -43,6 +43,11 @@ Making tokens is not counted. Rows are batched by their number of points, so a b
     python -m experiments.eval.period_windows --ckpts experiments/runs/enc_o3_ph/mae.pt --surveys ZTF
     python -m experiments.eval.period_windows --ckpts experiments/runs/enc_le2/mae.pt \\
         --points experiments/results/period_windows/points_test_ZTF.parquet        # the same points again
+
+A points file that is there is read, not made again. Under the default name it must have been made with
+the same settings (data root, split, surveys, window, stride, N list, cap, seed, star limit); if not, the
+command stops. A file named with ``--points`` is used as it is, with a NOTE; ``--strict-points`` makes
+the command stop there too. The job script always sets ``--strict-points``.
 """
 from __future__ import annotations
 
@@ -359,6 +364,7 @@ def main(argv=None):
     p.add_argument("--out-dir", default=OUT_DIR)
     p.add_argument("--points", default=None, help="the points file; default <out-dir>/points_<split>_<surveys>.parquet. A file that is there is read, not made again")
     p.add_argument("--fresh", action="store_true", help="make the points file again")
+    p.add_argument("--strict-points", action="store_true", help="with --points: stop when the file was made with other settings (the job script sets this)")
     add_device_arg(p)
     a = p.parse_args(argv)
     for n in a.ns:
@@ -385,10 +391,11 @@ def main(argv=None):
     if points_path.is_file() and not a.fresh:
         rows, meta = read_parquet(points_path)
         diff = [k for k in POINT_KEYS if json.loads(json.dumps(want[k])) != meta.get(k)]
-        if diff and not a.points:  # a default name: the settings must be the same
-            p.error(f"{points_path} was made with other settings ({', '.join(diff)}). Use --fresh to make it again, or --points with another name.")
+        what = "; ".join(f"{k}: the file has {meta.get(k)!r}, this command asks for {want[k]!r}" for k in diff)
+        if diff and (not a.points or a.strict_points):  # a default name, or --strict-points: the settings must be the same
+            p.error(f"{points_path} was made with other settings ({what}). Use --fresh to make it again, or --points with another name.")
         if diff:  # a file named by hand is taken as it is
-            print(f"NOTE: {points_path} was made with other settings than this command asks for ({', '.join(diff)}). The file is used as it is; --fresh makes it again.", flush=True)
+            print(f"NOTE: {points_path} was made with other settings than this command asks for ({what}). The file is used as it is; --fresh makes it again, --strict-points stops here.", flush=True)
         print(f"points   read {points_path}: {len(rows)} rows, {len({r['gaia_id'] for r in rows})} stars", flush=True)
     else:
         if data is None:
