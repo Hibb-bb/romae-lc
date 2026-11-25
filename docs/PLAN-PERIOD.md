@@ -137,6 +137,31 @@ sides exchange candidate files, format in `period/README.md`).
    accuracy and total time against a full-grid search.
 9. **The tool** — a small installable package with trained weights.
 
+## Improving the recipe (added 2026-11-24)
+
+Nothing in the recipe is fixed. Every number so far comes from a recipe tuned for the JEPA work, not for
+period finding. Order agreed with the user: first the model and the training on ZTF, then training on
+several surveys. One thing is NOT put off: testing the ZTF model on other surveys with no new training
+(step 4). It is cheap, and it tells which choices here matter for other surveys.
+
+All choices are made on VALIDATION stars. Test stars are scored once.
+
+Expected large gains, in the order to try them:
+
+1. Read the errors first: the sparse test gives scores per class and per number of points.
+2. Train on few points: thin the windows during training. The model was trained on full windows and is
+   tested on 16 or 32 points.
+3. Longer windows. Long-period variables have periods of hundreds of days and the window is 250 days, so
+   synthetic LPVs do not help before this. PS1, Gaia and Rubin-like data need it too. Choose the window
+   rule with the other surveys in mind (one TESS sector is a month).
+4. Synthetic stars for rare classes (test split: 3,880 eclipsing binaries, 61 LPVs, 26 delta Scuti, 19
+   Cepheids), with exact periods.
+5. The spectral layer: number of channels (8 now), a third harmonic next to f, 2f and f/2, a loss that
+   treats an alias as less wrong than a random miss, and how the windows of one star are combined.
+
+Expected small gains, one ablation table near the end: normalisation (RMSNorm), activation, and similar
+small parts of the transformer.
+
 ## Open questions and risks
 
 - Window length. The model reads 250-day windows. One TESS sector is a month; PS1 and Gaia have a few
