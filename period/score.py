@@ -628,6 +628,10 @@ def sparse_report(table, args, result: dict) -> None:
     result["timing"] = timing_rows(table)
     print("\nTiming (seconds per row; the warm-up is not in them)")
     print(metrics.format_table(result["timing"]))
+    print("NOTE: the two clocks are not the same. A model row is the forward pass of a batch divided by its rows "
+          "(GPU in the job; making the tokens is not in it). A classical row is one row at a time, with peak "
+          "picking and refining. Do not compare the two columns as speeds.")
+    result["timing_note"] = "model: batched forward pass per row; classical: one row at a time with peak picking and refining; not comparable"
 
     fig = args.fig or (str(Path(args.out).with_suffix(".png")) if args.out else None)
     if fig and fig != "none":
