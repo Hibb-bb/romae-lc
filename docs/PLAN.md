@@ -1,6 +1,14 @@
 # Plan and to-do list
 
-**The current plan is the ICML plan below (agreed 2026-11-03).** The sections after it are the
+**Two submissions (decided 2026-11-24).**
+
+1. **ICML: a cross-survey world model trained with JEPA.** This file. The plan of 2026-11-03 below still
+   holds, with the changes in "Cross-survey JEPA: where the ICML plan stands (11-24)" further down.
+2. **An astronomy journal: period finding with the spectral layer.** `docs/PLAN-PERIOD.md`.
+
+Both share the encoder and the spectral layer. A run that helps one paper is reported in that paper's file.
+
+**The ICML plan below was agreed 2026-11-03.** The sections after it are the
 older period / phase plan, kept as history. Every item carries a status: **done**, **alive**
 (still the plan), **parked** (not wrong, not now), **dropped** (with the reason). Dates are absolute.
 
@@ -266,6 +274,92 @@ enc_ls1 = enc_le1 + the star-level term (weight 1.0, SIGReg 0.02). Same views, s
 - The forecast is at or below the window mean, and the ceiling fell (0.31 vs 0.39): the token latents hold
   the flux less well than in enc_le1.
 - The first job died of GPU memory at step 7,400 (fragmented pool); fixed with expandable_segments.
+
+### Cross-survey JEPA: where the ICML plan stands (11-24)
+
+**Goal (unchanged, now stated for the submission):** a light-curve world model trained with JEPA, across
+surveys, for ICML. The JEPA runs already give usable period and class numbers, though not the best we have:
+
+| run | class F1 (mean / attn, test) | spectral peak within 10 % | forecast tail (predicted latent) |
+|---|---|---|---|
+| enc_o3_ph (EMA + recon head, the best in hand) | 0.578 / 0.563 | 0.851 | 0.60 |
+| enc_le1 (LeJEPA, token level) | 0.564 / 0.525 | 0.828 | 0.25 |
+| enc_ls1 (+ star term, mean pool) | 0.552 / 0.529 | 0.832 | 0.19 |
+| enc_le2 (dense global views, CLS star term) | 0.526 / 0.512 | 0.845 | 0.22 |
+
+The window mean scores 0.21 on the forecast, so no LeJEPA run forecasts yet.
+
+**What was found (11-23).** The token-level SIGReg was applied in a way that leaves a shortcut. It pools all
+tokens of a batch, so it tests the spread across stars only. `experiments/eval/token_spread.py` (job 3664318),
+in the 16-number loss space, with 15 % of the points visible:
+
+| run | share of token variance inside a window | brightness read from the token (R2) |
+|---|---|---|
+| enc_le1 | 0.003 | 0.001 |
+| enc_ls1 | 0.003 | 0.000 |
+| enc_le2 | 0.46 | 0.000 |
+| enc_o3_ph | 0.44 | 0.83 |
+| enc_j1 | 0.59 | 0.82 |
+
+enc_le1 and enc_ls1 give every token of a star the same code. enc_le2 has spread inside a star but no
+brightness in it (what it holds instead was not tested; time is the likely answer). The encoder output
+(384 numbers) still holds the brightness in every run (R2 about 0.98). The cause: the targets are learned
+and free, so the prediction loss pulls them to whatever is easy to predict.
+
+**The fix being tested: the tied target** (`--target-tied`, commit 3d2cc29; read by hand and its 13 tests
+pass, the two automated reviews were cut off). The target of a point is a small network on the point's own
+brightness and error, nothing else. SIGReg is on these targets. The prediction loss counts only points the
+predicting view did not keep. No EMA, no reconstruction head. Runs in the queue: `enc_lt1` (3672487, enc_le1 +
+fix), `enc_lts1` (3672488, + star term), `enc_lt2` (3672489, dense global views). To watch: the error of a
+star's points is nearly constant, so part of the target is easy to predict; and the target is low-level, close
+to reconstruction in a learned code.
+
+**Changes to the decisions of 11-03.**
+
+- "Token level only" no longer holds. The user chose (11-20) to add a star-level term after hchen38's
+  cross-survey LeJEPA (`experiments/star.py`), and the cross-survey design below is a star-level loss.
+  The token-level loss stays for the forecast (the world-model part).
+- The user's preference: no EMA and no reconstruction head.
+
+**The cross-survey design (user, 11-23).**
+
+- One input is two time series of the same star. Two ways to pick the pair: two surveys; or the same survey
+  at two different times. Each series gives 2 global views (about 512 days) and 4 shorter local views. Views
+  are made by masking for now; other ways later.
+- One predictor (a mixture of experts) maps every view into a shared space, whatever the survey. The
+  invariance loss is there, like the prediction loss.
+- The predictor is conditioned on the wavelength and on measured survey features (typical gap, typical
+  error, number of points). NO learned survey ID: an unseen survey has none.
+- Train on ZTF and ASAS-SN, test on ATLAS (`/projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2`; 15,155
+  train stars have both ZTF and ASAS-SN). More surveys are on disk (see `docs/PLAN-PERIOD.md`, step 5).
+- Test-time vector: the encoder output for ZTF and ASAS-SN (the shared-space vector is scored too, to
+  compare); the shared-space vector for ATLAS.
+- The main risk: with a predictor the encoder itself is not forced to be survey-free; with no predictor the
+  code keeps only what both surveys see. So "predictor or not" is a key experiment (runs 4 and 5 below).
+
+**Baselines, simplest first.**
+
+| # | run | what it tells |
+|---|---|---|
+| 0 | hand-made features + random forest on each survey separately; also fitted on ZTF + ASAS-SN, tested on ATLAS | the floor without a deep model |
+| 1 | the ZTF-only encoder (enc_o3_ph) on ATLAS, no new training | the size of the survey gap |
+| 2 | same recipe trained on ZTF and ASAS-SN pooled, no pairs | what mixing the data gives |
+| 3 | star-level loss, same-survey pairs only, no predictor | what the star-level loss gives |
+| 4 | + cross-survey pairs, no predictor | whether plain invariance is enough |
+| 5 | + a plain predictor conditioned on wavelength | whether the predictor helps |
+| 6 | the mixture-of-experts predictor | whether it beats the plain one |
+| C | an encoder trained with ATLAS included | the ceiling |
+
+Scores on ATLAS test stars: class F1 and period with the probe fitted on ZTF + ASAS-SN only; retrieval (is
+a star's ATLAS code closest to its own ZTF code); a survey probe (can the survey be told from the code).
+
+**State of the code.** `--surveys`, latent caches per survey, `experiments/eval/card_xsurvey.py`, the
+hand-feature baseline `rf_xsurvey.py` and the job `experiments/jobs/xsurvey.sh` are committed (f1a0d4e).
+Their review was cut off, so they are NOT reviewed and NOT yet run on real data. Baselines 0 and 1 need only
+this code. The paired training (two series per input, 512-day views, the conditioned predictor) is not started.
+
+**Next for ICML.** (1) Read the tied-target runs when they finish: forecast, token spread, class, period.
+(2) Review and run the cross-survey evaluation: baselines 0 and 1. (3) Build the paired training and run 2 to 6.
 
 # Older plan: period and phase (2026-10-07 to 2026-10-28)
 

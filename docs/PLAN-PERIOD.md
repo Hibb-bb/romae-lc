@@ -1,0 +1,155 @@
+# Plan: the period-finding paper (astro journal)
+
+Written 2026-11-24. This is one of two submissions. The other is the cross-survey JEPA world model
+for ICML (`docs/PLAN.md`). Both share the encoder and its spectral layer. Status words: **done**,
+**running**, **next**, **open** (not decided).
+
+## The paper in one paragraph
+
+A learned front end for period search. An encoder with a spectral layer (`src/spectral.py`) reads a
+light curve from any survey and gives a short list of candidate periods in one pass. A classical tool
+then refines them. The claim is not "a new periodogram that replaces Lomb-Scargle". The claims are:
+
+1. It puts the right peak first, where classical tools put an alias or half the period first.
+2. It keeps working with few observations, below the point where a blind classical search fails.
+3. One model serves several surveys, also one it never saw.
+4. It is a tool people can install, with trained weights and a known false-alarm rate.
+
+Venue: an astronomy journal (PASP, AJ or similar; **open**). The paper covers period finding only.
+Classification, forecasting and the JEPA loss belong to the ICML paper.
+
+## What the model is
+
+- The spectral layer sits after encoder layer 2. For every observation it takes a learned vector and
+  computes a Fourier sum at the real observation times, on about 20,000 trial frequencies (log grid,
+  periods 0.02 to 500 d). One channel starts as the raw brightness, so it starts as a Lomb-Scargle-like
+  periodogram. A small convolution along frequency gives one score per frequency; it also sees the power
+  at twice and half each frequency.
+- The scores are trained with a period target (cross-entropy on the bin of the catalogue period). So
+  the method is supervised by periods. Pretraining shapes the features; it does not give the scores.
+- The encoder reads 250-day windows of at most 256 points today.
+
+## Evidence so far
+
+All on ZTF. Numbers are the share of stars whose period is matched.
+
+**Our layer** (validation stars, 250-day windows, peak of the layer, `card_period`):
+
+| run | within 10 % | within 1 % | within 0.01 % | with aliases, 10 % |
+|---|---|---|---|---|
+| enc_o3_ph (EMA + recon + phase rope) | 0.851 | 0.835 | 0.747 | 0.892 |
+| enc_j1 (EMA + recon) | 0.849 | 0.833 | 0.742 | 0.891 |
+| enc_le2 (LeJEPA, dense global views) | 0.845 | | | 0.885 |
+| enc_ls1 (LeJEPA + star term) | 0.832 | 0.817 | 0.673 | 0.874 |
+| enc_le1 (LeJEPA, 16-point views) | 0.828 | 0.813 | 0.705 | 0.875 |
+
+The peak barely depends on the self-supervised loss. It depends more on how dense the views are that
+the layer trains on. MLP or attention probes on the pooled latent are worse (0.65 to 0.75 within 10 %),
+so the paper reads the spectrum, not a probe.
+
+**Classical tools** (5,058 ZTF test stars of the min2 set, whole light curves, about 676,000
+frequencies, 1 % tolerance, job 3672855, `period/results/baselines_test_ZTF.*`):
+
+| method | top-1 | top-3 | top-10 | top-1 with half / double allowed | stars per second |
+|---|---|---|---|---|---|
+| Lomb-Scargle, nifty-ls (CPU) | 0.19 | 0.21 | 0.30 | 0.87 | 28 |
+| Lomb-Scargle, cuPeriod (GPU) | 0.19 | 0.21 | 0.27 | 0.87 | 44 |
+| multi-band Lomb-Scargle, cuPeriod (GPU) | 0.19 | 0.21 | 0.28 | 0.88 | 83 |
+| phase dispersion (GPU) | 0.28 | 0.78 | 0.92 | 0.88 | 39 |
+| conditional entropy (GPU) | 0.25 | 0.76 | 0.88 | 0.84 | 46 |
+| multi-harmonic AOV (GPU) | 0.32 | 0.80 | 0.92 | 0.88 | 5 |
+| random candidates | 0.002 | 0.006 | 0.02 | 0.014 | |
+
+Lomb-Scargle puts half the period first for 3,424 of the 5,058 stars (eclipsing binaries).
+
+**What this does and does not show.**
+
+- The two tables are not comparable yet: different stars (validation / test), windows against whole
+  light curves, different grids.
+- Most of the top-1 gap is one effect: the catalogue lists the orbital period of an eclipsing binary
+  and Lomb-Scargle finds half of it. Our model was trained on catalogue periods, so it learned the
+  convention. Astronomers fix this with a doubling check. With half and double allowed we are level
+  with the classical tools (about 0.87).
+- So on dense ZTF data the honest claim is "as good as classical tools, and it picks the right peak
+  itself". The paper needs claims 2 and 3 to be strong.
+- Speed: on a proper grid the classical tools run at 5 to 83 stars per second on our GPU. Our full
+  encoder ran at about 65 stars per second (38 windows per star, coarser grid; `enc_ls1` cache job).
+  Same range. Speed is not a claim until both run on the same stars and grid.
+- A hint for the sparse case: in `enc_le1` training the views had about 16 points in 250 days and the
+  peak was still within 10 % for 0.43 of them. No classical number for so few points yet.
+
+## Baselines and tools
+
+Code in `period/` (own environment `period/.venv`; it must not import `src/` or `experiments/`; both
+sides exchange candidate files, format in `period/README.md`).
+
+- nifty-ls: fast Lomb-Scargle by NUFFT. Evenly spaced grid only, single band.
+- cuPeriod 1.3: Lomb-Scargle, box least squares, transit least squares, multi-harmonic AOV, phase
+  dispersion, conditional entropy, string length, SuperSmoother. Its default grid stops near one cycle
+  per day for survey cadence, so every method gets our own grid (0.02 to 500 d).
+- Fast Periodicity Weighting (Finkbeiner, Prince & Whitebook 2025, PASP 137, 054504): a phase-binning
+  periodogram for any wave shape. Its test design on synthetic waves is the model for ours. Only the
+  first part of the paper was read; its full comparison is promised for a second paper and the GPU
+  code seems to be on request. **open**: read sections 3.2 onward and decide whether we can run it.
+- Reference rules that a referee will ask for: Lomb-Scargle plus the doubling check for eclipsing
+  binaries; guessing from the population of periods (with and without the class).
+
+## Scores
+
+- Is the true period among the top 1, 3, 5, 10 candidates. Strict; with integer ratios allowed (half,
+  double, ...); with one-day aliases allowed. Tolerances 10 %, 1 %, 0.1 %.
+- Claims use 1 % or 0.1 %, or small k: at 10 % with ratios allowed, ten random guesses already hit 0.76.
+  Every table has a chance row.
+- Phase dispersion (Stellingwerf's theta) of the fold at the predicted period against the fold at the
+  catalogue period. It does not need the catalogue to be right. It cannot tell a period from its double.
+- Per class and per survey. Seconds per star, with what the time includes.
+- False-alarm rate: on stars with no periodic signal, how often the model reports a confident period.
+  Needs a confidence score (peak probability, entropy of the scores) and stars without a period.
+
+## Steps
+
+1. **Baselines installed and run on ZTF** — done (commits b0e380e, d6957a2, 82eb5e7; job 3672855).
+   Left: ATLAS and ASAS-SN; the nifty-ls GPU check (it fell back to the CPU for the whole job because
+   only the two-term self-test failed).
+2. **The sparse test, like for like** — running (workflow `sparse-period-test`). One 250-day window per
+   test star, thinned to 16, 24, 32, 48, 64, 96, 128 points and unthinned. Our model and the classical
+   tools get exactly the same points and are scored by the same code. References: the doubling rule and
+   the population guess. Per star the classical detection limit,
+   `N_min = 4 ln(M / FAP) (sigma / A)^2` (sine, white noise; M independent frequencies; FAP 0.01), and
+   the scores split into below and above it. This is the experiment that decides how strong the paper is.
+3. **Standardise the pretraining** — next. Encoder with only the period target, against the same with
+   the simplest self-supervised loss. If they tie, the paper's recipe is the simple one and pretraining
+   is a short ablation. Also: how much does the layer do alone (0, 1, 2 transformer layers before it).
+   The user prefers a recipe without EMA and without a reconstruction head; `enc_j1` (0.849) is the safe
+   fallback. Runs in the queue with the fixed token loss: `enc_lt1` (3672487), `enc_lts1` (3672488),
+   `enc_lt2` (3672489, dense global views).
+4. **Other surveys with no new training** — next. The ZTF model on ATLAS, ASAS-SN and the rest. Shows how
+   far per-band normalisation alone goes. The loader has `--surveys` (commit f1a0d4e, not yet reviewed).
+5. **One model for all surveys** — after 3 and 4. Train on several surveys, hold one or two out (ATLAS
+   first). Data in `/projects/bfrf/data/PC_matches`: ZTF, ASAS-SN, ATLAS, TESS, LINEAR, CSS, Gaia epochs,
+   PGIR, PS1, PTF, and joint sets (`ZTF-ATLAS-ASASSN-min2`: 41,340 / 5,204 / 5,133 stars;
+   `ZTF-ATLAS-ASASSN-isect`; a six-survey set). The band table has every band.
+6. **Synthetic data** — after 5. Simulated signals with exact periods placed on real observation times
+   and real noise. Two roles: more training data, and the test of generality (sweeps over wave shape,
+   noise, number of points and period as in the FPW paper; some wave shapes held out of training).
+7. **False alarms** — with 6. Stars with no period (real non-variables and simulated noise).
+8. **The pipeline numbers** — last. Our candidates, then a classical tool on narrow ranges; final
+   accuracy and total time against a full-grid search.
+9. **The tool** — a small installable package with trained weights.
+
+## Open questions and risks
+
+- Window length. The model reads 250-day windows. One TESS sector is a month; PS1 and Gaia have a few
+  dozen points over years, so a 250-day window holds almost nothing. A model for all surveys needs
+  flexible or longer windows (the 512-day views of the ICML plan point the same way). Rubin-like data
+  cannot be tested honestly before that.
+- With very few points the model may only guess the usual period of the class. The population-guess
+  reference is there to show this.
+- Splits. ZTF, ATLAS and ASAS-SN share the split by Gaia id (checked 2026-11-03). The other surveys are
+  not checked. A star must not be in train in one survey and in test in another.
+- TESS is the largest set and could dominate training.
+- The model learns the catalogue's periods, mistakes included. Synthetic training (step 6) is the answer.
+- Whole light curves. The classical tools use all years; our model uses windows. The paper must say how
+  a star's windows are combined, or the model must read longer windows.
+- Is the paper's model the small period finder (two layers and the spectral layer) or the full encoder?
+  Step 3 decides.
