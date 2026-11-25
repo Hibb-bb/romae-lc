@@ -25,7 +25,7 @@ The baseline tools:
 | `check_gpu.py` | checks that the GPU backends run |
 | `jobs/baselines.sh` | the Slurm job |
 | `points.py` | reads the points file of the sparse test |
-| `reference.py` | the reference methods (`ls_double`, `prior`, `prior_class`) and the detection limit (numpy only) |
+| `reference.py` | the reference methods (`ls_offset`, `ls_double`, `prior`, `prior_class`) and the detection limit (numpy; `ls_offset` uses finufft for speed) |
 | `run_points.py` | the command that runs the methods on a points file |
 | `jobs/points.sh` | the Slurm job of the sparse test |
 | `setup_env.sh`, `requirements.txt` | the Python environment |
@@ -367,11 +367,73 @@ lists `mjd`, `mag`, `mag_err`, `band` in raw units. The times are the ones the m
   series. So a single-band method uses all N points, as the model does. This assumes the same
   shape and amplitude in every band. `--bands split` keeps the bands apart (then a single-band
   method sees only its best band, about half of the points).
+- **`ls_offset`: the Lomb-Scargle to quote at small N.** Taking the band means off first costs
+  signal when a band has few points. With about 8 points the mean of a band is noisy, and it
+  holds part of the signal, because 8 points do not cover the cycle evenly. `ls_offset` does
+  not do that. At every trial frequency it fits one sinusoid for all bands **and one free
+  offset per band**, together (weighted least squares; the shared model of VanderPlas & Ivezic
+  2015 in its simplest form). Its power is the share of the chi2 around the band means that the
+  sinusoid takes away. It always gets the bands apart, whatever `--bands` says. It has no
+  smallest number of points per band (`gls_mb` is the same model in cuPeriod, but our wrapper
+  drops a band with fewer than 10 points, so it cannot run at N = 16). The row needs 3 points
+  more than it has bands. The peaks are picked and refined as for `nifty_ls`.
+  On made-up sines in two bands (250 days, periods 0.1 to 10 d, first candidate within 1 %):
+
+  | points | amplitude / noise | `nifty_ls`, bands merged | `ls_offset` | offsets known |
+  | --- | --- | --- | --- | --- |
+  | 8 + 8 | 10 | 0.85 | 1.00 | 1.00 |
+  | 8 + 8 | 5 | 0.74 | 0.90 | 0.93 |
+  | 5 + 11 | 5 | 0.72 | 0.88 | 0.96 |
+  | 12 + 12 | 5 | 0.99 | 1.00 | 1.00 |
+
+  So the two differ at N = 16 and are the same from N = 24 on. **Compare the model with
+  `ls_offset` (and `ls_offset_double`), not with the merged `nifty_ls`, at N = 16.**
 - A method that needs more points than the row has fails on that row, and the row counts as a
   miss. The column `failed` shows how many. cuPeriod's PDM needs 20 points; nifty-ls needs 10
   here.
 - The candidates file has the column `n_obs`. The model writes the same file with the method
   name `model:RUN`.
+
+**The same rule for "the first k candidates".** Two candidates of one row must be different
+peaks. The classical picker (`period/peaks.py`) asks for a distance in frequency of at least
+`max(0.1 % of f, 3 / baseline)`; the second term is about 0.012 cycles per day for 250 days.
+The model's picker (`experiments.eval.period_windows.top_peaks`) asks for
+`max(0.5 % of f, 3 / baseline)`, with the baseline of the same row (`--min-sep`,
+`--min-rayleigh`). So the model's rule is never the looser one. This matters for long periods:
+above about 60 to 80 days a list has room for one candidate only, on both sides. Before the
+floor `3 / baseline` was added to the model (commit bd32659 and earlier), the model could hold
+up to ten candidates there and recall at k = 3, 5, 10 favoured it for long-period stars. The
+first candidate was never affected. After refining its peaks the model checks the classical rule
+(`max(0.1 % of f, 3 / baseline)`) once more and drops a peak that fails, because refining can
+move two peaks towards each other. Measured on 20 ZTF test stars (enc_o3_ph, N = 16, 32, 64,
+all; 80 rows): without the floor 10 rows had a pair of model candidates closer than the
+classical rule allows, with it none. At 1 % and 0.1 % no recall changed. At 10 %, over all
+rows, strict@3 went from 0.800 to 0.787, strict@5 from 0.863 to 0.838, strict@10 from 0.887 to
+0.863 and ratio@10 from 1.000 to 0.975. That sample has only 2 long-period stars; expect more
+for long-period classes. `score` prints a NOTE for a model file made without the
+floor (no `min_rayleigh` in its notes); make such a file again.
+
+**The check that all files are from the same points.** `experiments.eval.period_windows` and
+`period.run_points` put `points_id` in the notes of the files they write: a hash of the stars,
+the N labels and every time, magnitude, error and band of the points file. `score --points
+FILE` works out the hash of FILE and compares.
+
+- A candidates file with another `points_id`, with rows for a (star, N) that FILE does not
+  have, or with another catalogue period, is from **other points**. `score` prints
+  `WARNING: OTHER POINTS`, makes no table and ends with exit 2 (`--mismatch stop`, the
+  default). `--mismatch skip` leaves the file out, makes the tables of the others and ends
+  with exit 3. `--mismatch keep` scores it anyway and says that the comparison is not like for
+  like. The job `period/jobs/points.sh` uses `skip` (`MISMATCH`), so one stale model file does
+  not cost the whole job; look for the warning in its log and for exit 3.
+- Every method should have a row for every (star, N) of FILE. If not (for example a classical
+  run with `--max-stars`), `score` prints `WARNING: NOT LIKE FOR LIKE` with the rows each
+  method has and misses, and the first table gets the number of stars per method and N.
+  `--common` scores only the rows that every method has.
+- The figure writes the number of stars under each N, as a range when the methods differ.
+- A file without `points_id` (an older file, or another tool) is treated as a file from other
+  points: the same stars with another draw of the points would look the same, so nothing shows
+  that it is like for like. `--allow-no-id` accepts it with a NOTE; then only its stars, N
+  labels and catalogue periods are compared.
 
 **The references** (`period/reference.py`). They show what a score is worth.
 
@@ -387,6 +449,8 @@ lists `mjd`, `mag`, `mag_err`, `band` in raw units. The times are the ones the m
   time span of the points. On made-up data the rule doubles a sine in about 2 % of the cases.
   It finds two dips of depths 0.5 and 0.3 mag (noise 0.03 mag) in 20 % of the cases with 32
   points, 70 % with 64, and 99 % with 128.
+- `ls_offset_double`: `ls_offset`, then the same fold test (on all points as one series, each
+  band minus its mean). At small N this is the fair classical first candidate.
 - `prior`: no light curve at all. The candidates are the k most common periods of the TRAIN
   split of the same data root, the same list for every star. They come from a histogram of
   log10(period) with bins of 0.02 dex: the fullest bin first, then the fullest bin that is not
@@ -475,8 +539,11 @@ give the file names, so use the same values for both. Job 1 reads a points file 
 and does not make it again. It **stops** when that file was made with other settings (another
 data root, N list, window, seed): the file name does not hold these. Give such a run its own
 files with `LABEL` (for example `LABEL=min2` with `DATA=.../ZTF-ATLAS-ASASSN-min2`), or make
-the points again with `ARGS="--fresh"` and then run every model and job 2 again. Job 2 scores every
-`experiments/results/period_windows/model_*_SPLIT_SURVEYS.parquet` that is there, and writes
+the points again with `ARGS="--fresh"` and then run every model and job 2 again (job 2 with
+`RUN_ARGS="--fresh"`). Job 2 scores every
+`experiments/results/period_windows/model_*_SPLIT_SURVEYS.parquet` that is there and was made
+from this points file (see the check above; a file from other points is left out with a
+warning, and the job ends with exit 3), and writes
 `period/results/classical_SPLIT_SURVEYS.parquet` and `period/results/sparse_SPLIT_SURVEYS.json`
 and `.png`. More settings are at the top of the two scripts.
 
@@ -488,7 +555,7 @@ CUDA_VISIBLE_DEVICES= .venv/bin/python -m experiments.eval.period_windows \
     --ckpts experiments/runs/enc_o3_ph/mae.pt --max-stars 20 --ns 16 32 64 all --out-dir $D
 export OPENBLAS_NUM_THREADS=8 OMP_NUM_THREADS=8 NUMBA_NUM_THREADS=8
 period/.venv/bin/python -m period.run_points --points $D/points_test_all.parquet \
-    --methods nifty_ls,pdm,ls_double,prior --out $D/classical.parquet
+    --methods nifty_ls,ls_offset,pdm,ls_double,ls_offset_double,prior --out $D/classical.parquet
 period/.venv/bin/python -m period.score $D/classical.parquet $D/model_enc_o3_ph_test_all.parquet \
     --points $D/points_test_all.parquet --out $D/sparse.json
 ```

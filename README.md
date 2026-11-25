@@ -591,8 +591,17 @@ classical tools fail?
   The model may only use these points, so they are standardised with their own median and
   scatter per band (`--norm points`), not with those of the whole light curve as in training.
   `--norm pooled` uses one scale for all bands; it is steadier with few points per band.
-- **The references.** `ls_double` (Lomb-Scargle plus the usual fold test for twice the period:
-  the fair classical first candidate), `prior` and `prior_class` (the most common periods of
+  Two more things keep it fair. Two candidates of one row must be different peaks by the same
+  rule on both sides (at least 3 / baseline apart in frequency), so "the first k" means the
+  same. And every candidates file carries a hash of the points it was made from
+  (`points_id`); `period.score --points` stops (or leaves the file out, in the job) when a
+  file was made from other points, and warns when the methods do not have the same stars.
+- **The classical Lomb-Scargle at small N.** `ls_offset` fits one sinusoid and one free offset
+  per band together, at every trial frequency. Taking the band means off first (`nifty_ls`
+  with merged bands) loses signal when a band has about 8 points, so at N = 16 compare the
+  model with `ls_offset`. From N = 24 on the two agree.
+- **The references.** `ls_double` and `ls_offset_double` (Lomb-Scargle plus the usual fold test
+  for twice the period: the fair classical first candidate), `prior` and `prior_class` (the most common periods of
   the train split, no light curve: what population knowledge alone gives), and the chance row.
 - **The detection limit.** For each row, the number of points Lomb-Scargle needs to see a
   sinusoid of the star's amplitude above the noise: `N_min = 4 ln(M / FAP) (sigma / A)^2`. The

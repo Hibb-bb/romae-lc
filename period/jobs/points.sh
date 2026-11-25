@@ -20,6 +20,10 @@
 #
 # It reads   experiments/results/period_windows/points_SPLIT_SURVEYS.parquet
 #            experiments/results/period_windows/model_*_SPLIT_SURVEYS.parquet   (every run that is there)
+# A model file that is there but was made from other points (for example before the points
+# were made again with ARGS="--fresh") is named in the log with "WARNING: OTHER POINTS" and
+# left out. The classical file is checked the same way. Pieces of an earlier classical run
+# on other points stop the run; then set RUN_ARGS="--fresh".
 # It writes  period/results/classical_SPLIT_SURVEYS.parquet     the candidates of the classical tools
 #            period/results/sparse_SPLIT_SURVEYS.json and .png  the tables and the figure
 #
@@ -30,11 +34,17 @@
 #   SURVEYS, SPLIT, MAX_STARS, LABEL   as for experiments/jobs/period_windows.sh (they give the file names)
 #   POINTS      the points file (default: the name above)
 #   MODELS      candidates files of the model, with spaces (default: every model_*_SPLIT_SURVEYS.parquet)
-#   METHODS     comma list (default: nifty_ls,nifty_ls_n2,mhaov,pdm,ce,bls,ls_double,prior,prior_class)
+#   METHODS     comma list (default: nifty_ls,ls_offset,nifty_ls_n2,mhaov,pdm,ce,bls,ls_double,
+#               ls_offset_double,prior,prior_class). ls_offset is Lomb-Scargle with a free offset
+#               per band; it is the one to compare with the model at N = 16.
 #   BANDS       merge or split (default merge: all bands as one series, so every point is used)
 #   BACKEND     cpu or gpu for the cuPeriod methods (default cpu)
 #   RUN_ARGS    extra flags for period.run_points (for example "--double-threshold 3")
 #   SCORE_ARGS  extra flags for period.score
+#   MISMATCH    what to do with a candidates file that was NOT made from this points file
+#               (period.score compares the hash of the points in the notes of each file):
+#               skip (default here): leave it out, make the tables of the others, end with exit 3;
+#               stop: no tables, exit 2;  keep: score it anyway (not like for like)
 #   SCORE_ONLY  1: do not run the classical tools again, only the tables
 N=${SLURM_CPUS_PER_TASK:-16}
 export OMP_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N NUMBA_NUM_THREADS=$N PYTHONUNBUFFERED=1
@@ -62,7 +72,9 @@ if [ "${SCORE_ONLY:-0}" != 1 ]; then
 fi
 if [ $st = 0 ]; then
     python -m period.score "$OUT" $MODELS --points "$POINTS" \
-        --out "period/results/sparse_${SPLIT}_${TAG}.json" ${SCORE_ARGS:-} || st=$?
+        --mismatch "${MISMATCH:-skip}" --out "period/results/sparse_${SPLIT}_${TAG}.json" ${SCORE_ARGS:-} || st=$?
+    [ $st = 3 ] && echo "The tables were made, but at least one candidates file was left out (see WARNING: OTHER POINTS above)."
+    [ $st = 2 ] && echo "No tables: see STOP above."
 else
     echo "The run did not finish. Rows written so far are in $OUT.parts/ . Submit the same job again to go on."
 fi

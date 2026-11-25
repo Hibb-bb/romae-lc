@@ -131,6 +131,12 @@ def test_model_saw_exactly_the_points_of_the_file(runs):
         assert c["below_min_tokens"] == (r["n_points"] < 4) and c["method"] == "model:toy_a"
     assert any(c["below_min_tokens"] for c in cands)
     assert notes["p_min"] == 0.1 and notes["p_max"] == 100.0
+    # without the floor between peaks: never fewer candidates, the same first one
+    free, free_notes = pw.model_candidates(runs["toy_a"]["ckpt"], rows, k=5, batch_size=7, min_rayleigh=0.0)
+    assert free_notes["min_rayleigh"] == 0.0 and notes["min_rayleigh"] == 3.0
+    assert all(len(f["periods"]) >= len(c["periods"]) for f, c in zip(free, cands))
+    assert np.allclose([f["periods"][0] for f in free], [c["periods"][0] for c in cands], rtol=1e-5)
+    assert pw.row_baseline(rows[0]) == max(rows[0]["mjd"]) - min(rows[0]["mjd"]) > 0
     # the pooled normalisation: another method name, other tokens, the same points
     pooled, _ = pw.model_candidates(runs["toy_a"]["ckpt"], rows[:6], k=5, norm="pooled")
     assert pooled[0]["method"] == "model:toy_a:pooled" and [c["n_points"] for c in pooled] == [r["n_points"] for r in rows[:6]]
@@ -139,6 +145,12 @@ def test_model_saw_exactly_the_points_of_the_file(runs):
 def test_candidates_file(runs):
     rows, meta = pw.read_parquet(runs["toy_a"]["cands"])
     assert meta["method"] == "model:toy_a" and meta["norm"] == "points" and meta["points"] == runs["toy_a"]["points"]
+    # the notes say which points the file was made from, and the rule between two peaks
+    prows, pmeta = pw.read_parquet(runs["toy_a"]["points"])
+    assert meta["points_id"] == pw.points_id(prows) == pmeta["points_id"] and meta["min_rayleigh"] == 3.0
+    changed = [dict(r) for r in prows]
+    changed[3] = dict(changed[3], mag=[changed[3]["mag"][0] + 1e-6] + changed[3]["mag"][1:])
+    assert pw.points_id(changed) != meta["points_id"] and pw.points_id(prows[:-1]) != meta["points_id"]
     for c in rows:
         p = np.asarray(c["periods"])
         assert 1 <= len(p) <= 5 and len(c["scores"]) == len(c["probs"]) == len(p)
@@ -172,6 +184,20 @@ def test_top_peaks_are_distinct_and_refined():
     f_local = spectral_frequency(layer, None, "local")
     assert torch.allclose(1.0 / periods[:, 0], f_local.double(), rtol=1e-5)
     assert torch.allclose(prob[:, 0], torch.softmax(lg, -1).max(-1).values.double()) and (mass[:, 0] >= prob[:, 0]).all()
+    # the floor of the classical picker: 3 / baseline cycles per day. The peaks are at 0.0033, 0.0070 and
+    # 0.0148 c/d. With 300 days (floor 0.010) the second is too close to the first and the third is not;
+    # with 1000 days (floor 0.003) all three stay; with 250 days (floor 0.012) only the first is left.
+    two = torch.stack([lg[0], lg[0], lg[0]])
+    per, logit3, *_ = pw.top_peaks(two, layer, k=4, min_sep=0.005, baseline=torch.tensor([300.0, 1000.0, 250.0]))
+    c3 = (torch.log(1.0 / per) - layer.log_f0) / step
+    assert torch.allclose(c3[0, :2], torch.tensor([1000.3, 3999.0], dtype=torch.float64), atol=0.6) and torch.isnan(per[0, 2:]).all()
+    assert torch.allclose(c3[1, :3], coord[0, :3]) and torch.isnan(per[2, 1:]).all() and torch.allclose(per[:, 0], periods[0, 0])
+    for row, base in zip(per, (300.0, 1000.0, 250.0)):  # the rule of period/peaks.py holds for every pair
+        f = 1.0 / row[torch.isfinite(row)]
+        d = (f[:, None] - f[None, :]).abs() + torch.eye(len(f))
+        assert (d >= torch.maximum(1e-3 * torch.maximum(f[:, None], f[None, :]), torch.tensor(3.0 / base)) - 1e-9).all()
+    off = pw.top_peaks(two, layer, k=4, min_sep=0.005, baseline=250.0, min_rayleigh=0.0)[0]
+    assert torch.allclose(off[0], periods[0], equal_nan=True)  # no floor: as without a baseline
     # a smaller distance lets the close peak in
     periods2, logit2, *_ = pw.top_peaks(lg, layer, k=4, min_sep=0.001)
     assert torch.isfinite(periods2[0]).all() and (logit2[0] - float(lg[0, 1006])).abs().min() < 1e-6
@@ -212,3 +238,14 @@ def test_period_side_reads_the_files(runs, tmp_path):
     n_stars = len({r["gaia_id"] for r in _rows(runs["toy_a"]["points"])})
     assert all(r["n"] == n_stars for r in rows if r["N"] == "8")
     assert len(res["detection_limit"]["rows"]) == len(_rows(runs["toy_a"]["points"])) and out.with_suffix(".png").is_file()
+    # the two environments work out the same hash of the points, so the files pass the like-for-like check
+    assert "2 of 2 candidates file(s) carry this points_id" in done.stdout and "OTHER POINTS" not in done.stdout
+    assert res["like_for_like"]["points_id"] == pw.read_parquet(runs["toy_a"]["cands"])[1]["points_id"]
+    assert res["like_for_like_rows"]["same"] is True
+    # other points (another seed) under another name: the model's file is refused
+    rows, meta = pw.read_parquet(runs["toy_a"]["points"])
+    other = pw.build_points(meta["data"], "test", ("ZTF",), 100.0, 0.25, NS, 48, 1, None, 8)
+    pw.write_parquet(tmp_path / "points_other.parquet", other, pw.points_schema(), dict(meta, seed=1, points_id=pw.points_id(other)))
+    done = subprocess.run([str(python), "-m", "period.score", runs["toy_a"]["cands"], "--points", str(tmp_path / "points_other.parquet"),
+                           "--fig", "none"], cwd=REPO, env=env, capture_output=True, text=True, timeout=300)
+    assert done.returncode == 2 and "OTHER POINTS" in done.stdout and "STOP" in done.stdout

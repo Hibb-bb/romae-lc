@@ -19,12 +19,23 @@ Like for like:
   then uses only the band with the most points, and a ``_mb`` method every
   band with at least 10 points.
 
-Methods: every name of ``period/methods.py``, and three reference methods
+Methods: every name of ``period/methods.py``, and five reference methods
 (``period/reference.py``):
 
+    ls_offset    Lomb-Scargle with one free offset per band, fitted together
+                 with the sinusoid. It always gets the bands apart, whatever
+                 ``--bands`` says, and has no smallest number of points per
+                 band. This is the fair Lomb-Scargle for few points in two or
+                 more bands: taking the band means off first (``--bands
+                 merge``) loses signal when a band has about 8 points.
     ls_double    nifty_ls, then the fold test for twice the first period
+    ls_offset_double   ls_offset, then the same fold test
     prior        the most common periods of the TRAIN split; no light curve
     prior_class  the same per class (uses the class label)
+
+The notes of the file carry ``points_id``, a hash of the points file
+(``period.points.points_id``). ``period.score --points`` checks it. Pieces of
+an earlier run on other points stop the run ("other settings"); use ``--fresh``.
 
 A long run is written in pieces and can be started again, as
 ``period.run_baselines`` does (``--part-stars``, ``--part-minutes``, ``--fresh``).
@@ -44,11 +55,12 @@ from period import grid as grid_mod
 from period import reference
 from period.io import PartWriter, make_row
 from period.methods import METHODS, Result, best_band, parse_methods, run_method
-from period.points import merge_bands, read_points
+from period.peaks import pick_peaks, refine_peaks
+from period.points import merge_bands, points_id, read_points
 from period.run_baselines import Stopped, _stop, warm_up
 
-REFERENCE = ("ls_double", "prior", "prior_class")
-DEFAULT = "nifty_ls,nifty_ls_n2,mhaov,pdm,ce,bls,ls_double,prior,prior_class"
+REFERENCE = ("ls_offset", "ls_double", "ls_offset_double", "prior", "prior_class")
+DEFAULT = "nifty_ls,ls_offset,nifty_ls_n2,mhaov,pdm,ce,bls,ls_double,ls_offset_double,prior,prior_class"
 
 
 def parse_point_methods(text: str) -> list[str]:
@@ -64,16 +76,40 @@ def parse_point_methods(text: str) -> list[str]:
     return out
 
 
-def run_ls_double(bands: dict, grid, k: int, backend: str, refine: bool, threshold: float,
-                  ls: Result | None = None) -> Result:
-    """``nifty_ls`` and then the fold test (:func:`period.reference.ls_double`).
+def run_ls_offset(bands: dict, grid, k: int, refine: bool = True) -> Result:
+    """Lomb-Scargle with one free offset per band (:func:`period.reference.offset_ls_power`).
 
-    ``ls`` is the nifty_ls result of the same row when it was run already.
-    The test uses the band that nifty_ls used (with ``--bands merge`` that is
-    all points).
+    ``bands`` are the bands of the row, apart. The peaks are picked and
+    refined as for nifty_ls (``period/peaks.py``). A failure is recorded, not
+    raised. The seconds are the periodogram (on the CPU), the peak picking
+    and the refinement.
+    """
+    n = int(sum(v[0].size for v in bands.values()))
+    start = time.perf_counter()
+    try:
+        freq = grid.frequency
+        power = reference.offset_ls_power(bands, grid)
+        idx = pick_peaks(freq, power, k, baseline=grid.baseline)
+        peak_f = refine_peaks(freq, power, idx) if refine else freq[idx]
+    except Exception as exc:  # the run goes on with the next row
+        return Result(method="ls_offset", seconds=time.perf_counter() - start, n_points=n, n_freq=grid.n,
+                      error=f"{type(exc).__name__}: {exc}"[:500])
+    return Result(method="ls_offset", periods=1.0 / peak_f, scores=power[idx], seconds=time.perf_counter() - start,
+                  band="+".join(b for b in bands if bands[b][0].size), n_points=n, n_freq=grid.n, backend="finufft")
+
+
+def run_ls_double(bands: dict, grid, k: int, backend: str, refine: bool, threshold: float,
+                  ls: Result | None = None, method: str = "ls_double") -> Result:
+    """Lomb-Scargle and then the fold test (:func:`period.reference.ls_double`).
+
+    ``ls`` is the Lomb-Scargle result of the same row when it was run already
+    (nifty_ls for ``ls_double``, ls_offset for ``ls_offset_double``; without
+    it nifty_ls is run). The test uses the points of the largest series in
+    ``bands`` (with merged bands that is all points, each band minus its
+    mean).
     """
     ls = ls if ls is not None else run_method("nifty_ls", bands, grid, k, backend, refine=refine)
-    out = Result(method="ls_double", periods=ls.periods, scores=ls.scores, seconds=ls.seconds,
+    out = Result(method=method, periods=ls.periods, scores=ls.scores, seconds=ls.seconds,
                  band=ls.band, n_points=ls.n_points, n_freq=ls.n_freq, backend=ls.backend, error=ls.error)
     if ls.error or not ls.periods.size:
         return out
@@ -148,7 +184,7 @@ def main(argv=None) -> int:
               + ", ".join(f"{p:.3g}" for p in prior.all) + " d", flush=True)
 
     meta = {
-        "points": str(args.points), "methods": methods, "bands": args.bands, "k": args.k,
+        "points": str(args.points), "points_id": points_id(args.points), "methods": methods, "bands": args.bands, "k": args.k,
         "p_min": args.p_min, "p_max": args.p_max, "oversample": args.oversample, "max_freq": args.max_freq,
         "max_stars": args.max_stars, "backend": args.backend, "nifty_backend": nifty_backend,
         "refine": not args.no_refine, "double_threshold": args.double_threshold,
@@ -200,7 +236,15 @@ def main(argv=None) -> int:
                         out_rows.append(make_row(row.gaia_id, m, row.period, [], n_points=row.n_points,
                                                  error=grid_error, **common))
                         continue
-                    if m == "ls_double":
+                    if m == "ls_offset":
+                        res = done[m] = run_ls_offset(row.bands, grid, args.k, not args.no_refine)
+                    elif m == "ls_offset_double":
+                        if "ls_offset" not in done:
+                            done["ls_offset"] = run_ls_offset(row.bands, grid, args.k, not args.no_refine)
+                        # the fold test always gets all points as one series
+                        res = run_ls_double(merge_bands(row.bands), grid, args.k, "cpu", not args.no_refine,
+                                            args.double_threshold, done["ls_offset"], method=m)
+                    elif m == "ls_double":
                         res = run_ls_double(bands, grid, args.k, backend_of(m), not args.no_refine,
                                             args.double_threshold, done.get("nifty_ls"))
                     else:

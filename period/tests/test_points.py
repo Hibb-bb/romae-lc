@@ -13,9 +13,9 @@ import pytest
 
 from period import check_gpu, reference, run_baselines, run_points, score
 from period.grid import frequency_grid
-from period.io import META_KEY, PartWriter, make_row, read_candidates, read_meta, schema
+from period.io import META_KEY, PartWriter, make_row, read_candidates, read_meta, schema, write_candidates
 from period.methods import Result, run_method
-from period.points import merge_bands, n_obs_key, read_points, split_bands
+from period.points import merge_bands, n_obs_key, points_id, read_points, split_bands
 
 from .conftest import band_cell, shape, write_dataset
 
@@ -241,6 +241,97 @@ def test_lomb_scargle_finds_a_sine_above_n_min_and_not_far_below():
     assert found(int(n_min / 4)) <= 0.2
 
 
+# --- ls_offset ----------------------------------------------------------------
+
+
+def _two_bands(n: int, n_g: int, period: float, amp: float, noise: float, seed):
+    """A sine in two bands with different means; ``n_g`` of the ``n`` points are in g."""
+    rng = np.random.default_rng(seed)
+    t = np.sort(rng.uniform(0.0, WINDOW, n))
+    y = amp * np.sin(2 * np.pi * t / period + rng.uniform(0, 2 * np.pi)) + noise * rng.normal(size=n)
+    e = np.full(n, noise) * rng.uniform(0.8, 1.2, n)
+    g = np.zeros(n, bool)
+    g[rng.permutation(n)[:n_g]] = True
+    return {"g": (t[g], y[g] + 0.5, e[g]), "r": (t[~g], y[~g], e[~g])}
+
+
+def test_offset_ls_is_the_fit_with_one_offset_per_band():
+    bands = _two_bands(20, 7, 1.7, 0.2, 0.05, 0)
+    t, y, e = (np.concatenate([bands[b][i] for b in bands]) for i in range(3))
+    in_g = np.arange(20) < 7
+    freq = np.array([0.3, 1 / 1.7, 2.2, 7.7])
+
+    def chi2(cols):
+        design = np.stack(cols, 1) / e[:, None]
+        coef, *_ = np.linalg.lstsq(design, y / e, rcond=None)
+        return float(np.sum((y / e - design @ coef) ** 2))
+
+    base = chi2([in_g, ~in_g])
+    arg = 2 * np.pi * freq[:, None] * (t - t.min())
+    direct = [1 - chi2([in_g, ~in_g, np.cos(a), np.sin(a)]) / base for a in arg]
+    assert np.allclose(reference.offset_ls_power(bands, freq), direct, atol=1e-9)
+    # the fast form on the grid gives the same numbers as plain numpy
+    grid = frequency_grid(float(t.max() - t.min()))
+    fast, plain = reference.offset_ls_power(bands, grid), reference.offset_ls_power(bands, grid, fast=False)
+    assert fast.shape == (grid.n,) and np.allclose(fast, plain, atol=1e-7) and 0 <= fast.min() and fast.max() <= 1
+    assert abs(1 / grid.frequency[int(np.argmax(fast))] - 1.7) < 0.01
+    # the offsets do not matter; a band with one point is fine; too few points is an error
+    moved = {"g": (bands["g"][0], bands["g"][1] + 3.0, bands["g"][2]), "r": bands["r"]}
+    assert np.allclose(reference.offset_ls_power(moved, grid), fast, atol=1e-7)
+    one = {"g": tuple(v[:1] for v in bands["g"]), "r": bands["r"]}
+    assert np.allclose(reference.offset_ls_power(one, grid), reference.offset_ls_power({"r": bands["r"]}, grid), atol=1e-7)
+    with pytest.raises(ValueError, match="needs at least 5"):
+        reference.offset_ls_power({"g": tuple(v[:2] for v in bands["g"]), "r": tuple(v[:2] for v in bands["r"])}, grid)
+    res = run_points.run_ls_offset({"g": tuple(v[:2] for v in bands["g"])}, grid, 3)
+    assert res.error and res.periods.size == 0 and res.n_points == 2
+    flat = {"g": (np.arange(6.0), np.ones(6), np.ones(6))}
+    assert not reference.offset_ls_power(flat, grid).any()
+
+
+def test_offset_ls_beats_band_means_taken_off_with_16_points():
+    """8 + 8 points, amplitude 5 sigma: the free offsets find more periods than the merged series."""
+    hits = {"merged": 0, "offset": 0, "known": 0}
+    trials = 80
+    for seed in range(trials):
+        period = float(np.exp(np.random.default_rng([7, seed]).uniform(np.log(0.1), np.log(10.0))))
+        bands = _two_bands(16, 8, period, 0.15, 0.03, [8, seed])
+        t = np.concatenate([bands["g"][0], bands["r"][0]])
+        grid = frequency_grid(float(t.max() - t.min()))
+        known = {"x": (t, np.concatenate([bands["g"][1] - 0.5, bands["r"][1]]), np.concatenate([bands["g"][2], bands["r"][2]]))}
+        for name, res in (("merged", run_method("nifty_ls", merge_bands(bands), grid, 3)),
+                          ("offset", run_points.run_ls_offset(bands, grid, 3)),
+                          ("known", run_method("nifty_ls", known, grid, 3))):
+            hits[name] += bool(res.ok and abs(res.periods[0] - period) < 0.01 * period)
+    assert hits["offset"] >= hits["merged"] + 5 and hits["offset"] >= 0.8 * trials
+    assert hits["known"] >= hits["offset"] - 2  # the true offsets are the upper end
+    # with many points per band the two agree
+    bands = _two_bands(120, 60, 0.737, 0.15, 0.03, 5)
+    grid = frequency_grid(WINDOW)
+    a, b = run_method("nifty_ls", merge_bands(bands), grid, 5), run_points.run_ls_offset(bands, grid, 5)
+    assert abs(a.periods[0] - b.periods[0]) < 1e-4 and b.band == "g+r" and b.n_points == 120 and len(b.periods) == 5
+    f = np.sort(1 / b.periods)
+    assert (np.diff(f) >= 3.0 / grid.baseline - 2 * grid.df).all()  # distinct peaks, the shared rule
+
+
+def test_run_points_with_the_offset_methods(points_file, tmp_path):
+    out = tmp_path / "c.parquet"
+    assert run_points.main(["--points", str(points_file), "--methods", "ls_offset_double,ls_offset,nifty_ls", "--k", "5",
+                            "--bands", "split", "--no-warm-up", "--out", str(out)]) == 0
+    table = read_candidates(out)
+    assert len(table["method"]) == len(STARS) * len(NS) * 3
+    # the offset methods never fail here; nifty_ls can (a band of 16 points split in two has fewer than 10)
+    assert not any(e for e, m in zip(table["error"], table["method"]) if m.startswith("ls_offset"))
+    row = lambda gid, m, n: next(i for i in range(len(table["method"])) if (table["gaia_id"][i], table["method"][i], table["n_obs"][i]) == (gid, m, n))
+    i = row("1", "ls_offset", "16")
+    # every point of the row and both bands, also with --bands split (nifty_ls then has one band)
+    assert table["n_points"][i] == 16 and table["band"][i] == "g_ZTF+r_ZTF" and table["n_points"][row("1", "nifty_ls", "32")] < 32
+    assert abs(table["periods"][row("1", "ls_offset", "all")][0] - 0.737) < 0.005
+    assert abs(table["periods"][row("2", "ls_offset", "all")][0] - 1.613 / 2) < 0.01  # half the period ...
+    assert abs(table["periods"][row("2", "ls_offset_double", "all")][0] - 1.613) < 0.02  # ... doubled by the fold test
+    assert table["periods"][row("1", "ls_offset_double", "all")][0] == table["periods"][row("1", "ls_offset", "all")][0]
+    assert "ls_offset" in run_points.DEFAULT and run_points.parse_point_methods("ls_offset,fast")[0] == "ls_offset"
+
+
 # --- the run and the tables by N ----------------------------------------------
 
 
@@ -309,6 +400,110 @@ def test_run_points_and_the_tables_by_n(points_file, tmp_path, capsys):
     # without the points file: the tables by N, no limit
     assert score.main([str(out), "--no-classes", "--fig", "none"]) == 0
     assert "detection-limit table is skipped" in capsys.readouterr().out
+
+
+def test_points_id(points_file, tmp_path):
+    """The hash follows the points, not the name or the notes of the file."""
+    same = write_points(tmp_path / "again.parquet", data="elsewhere")
+    assert points_id(same) == points_id(points_file) and len(points_id(same)) == 16
+    assert points_id(write_points(tmp_path / "fewer.parquet", stars=STARS[:3])) != points_id(points_file)
+    assert points_id(write_points(tmp_path / "ns.parquet", ns=("16", "32"))) != points_id(points_file)
+    table = pq.read_table(str(points_file))
+    mags = table.column("mag").to_pylist()
+    mags[5][2] += 1e-9  # one magnitude moved a little
+    moved = table.set_column(table.column_names.index("mag"), "mag", pa.array(mags, pa.list_(pa.float64())))
+    pq.write_table(moved, str(tmp_path / "moved.parquet"))
+    assert points_id(tmp_path / "moved.parquet") != points_id(points_file)
+
+
+def _model_file(path, points, name="model:x", meta=None, shift=0.0):
+    """A candidates file as the model writes it, with one row per row of the points file."""
+    rows, _ = read_points(points)
+    cands = [make_row(r.gaia_id, name, r.period + shift, [r.period, 2 * r.period], scores=[2.0, 1.0],
+                      n_points=r.n_points, n_obs=r.n_obs, class_str=r.class_str, superclass_str=r.superclass_str,
+                      seconds=0.001) for r in rows]
+    write_candidates(path, cands, {"points_id": points_id(points), "p_min": 0.02, "p_max": 500.0, "min_sep": 0.005,
+                                   "min_rayleigh": 3.0} if meta is None else meta)
+    return path
+
+
+def test_score_checks_the_points_of_every_file(points_file, tmp_path, capsys):
+    """A candidates file made from other points is not put in the same table without a word."""
+    classical = tmp_path / "classical.parquet"
+    assert run_points.main(["--points", str(points_file), "--methods", "nifty_ls", "--no-warm-up", "--out", str(classical)]) == 0
+    assert read_meta(classical)["points_id"] == points_id(points_file)
+    good = _model_file(tmp_path / "model_good.parquet", points_file, "model:good")
+    small_points = write_points(tmp_path / "points_small.parquet", stars=STARS[:2], ns=("16", "32"))
+    stale = _model_file(tmp_path / "model_stale.parquet", small_points, "model:stale")
+    capsys.readouterr()
+    base = ["--points", str(points_file), "--no-classes", "--fig", "none"]
+
+    # every file from these points: no warning
+    assert score.main([str(classical), str(good)] + base) == 0
+    text = capsys.readouterr().out
+    assert "2 of 2 candidates file(s) carry this points_id" in text and "WARNING" not in text
+    assert "every method has the same 16 (star, N) rows" in text and "stars per N (the same for every method)" in text
+
+    # one file from other points: the default stops, before any table
+    assert score.main([str(classical), str(stale)] + base) == 2
+    text = capsys.readouterr().out
+    assert "WARNING: OTHER POINTS" in text and "model_stale.parquet" in text and "STOP" in text
+    assert "First candidate against N" not in text
+
+    # skip: the tables of the good files, exit 3, and the JSON says what was left out
+    out = tmp_path / "s.json"
+    assert score.main([str(classical), str(good), str(stale)] + base + ["--mismatch", "skip", "--out", str(out)]) == 3
+    text = capsys.readouterr().out
+    assert "left out" in text and "model:good" in text and "model:stale  " not in text
+    res = json.loads(out.read_text())
+    assert not any(r["method"] == "model:stale" for r in res["by_n"]["0.01"])
+    bad = [f for f in res["like_for_like"]["files"] if f["problems"]]
+    assert [f["methods"] for f in bad] == [["model:stale"]] and bad[0]["same_id"] is False
+    assert score.main([str(stale)] + base + ["--mismatch", "skip"]) == 2  # nothing is left
+    capsys.readouterr()
+
+    # keep: scored, with a loud warning; the methods have their own counts
+    assert score.main([str(classical), str(stale)] + base + ["--mismatch", "keep", "--out", str(out)]) == 0
+    text = capsys.readouterr().out
+    assert "NOT like for like" in text and "WARNING: NOT LIKE FOR LIKE" in text and "WARNING: stars per N, per method" in text
+    rc = json.loads(out.read_text())["like_for_like_rows"]
+    by = {r["method"]: r for r in rc["methods"]}
+    assert rc["same"] is False and rc["reference_rows"] == 16 and rc["common_rows"] == 4
+    assert by["model:stale"]["missing"] == 12 and by["model:stale"]["missing_by_n"] == {"16": 2, "32": 2, "64": 4, "all": 4}
+    assert by["nifty_ls"]["missing"] == 0
+    # --common: only the rows that every method has
+    assert score.main([str(classical), str(stale)] + base + ["--mismatch", "keep", "--common", "--out", str(out)]) == 0
+    assert "--common: only the 4 rows" in capsys.readouterr().out
+    rows = json.loads(out.read_text())["by_n"]["0.01"]
+    assert {r["N"] for r in rows} == {"16", "32"} and all(r["n"] == 2 for r in rows)
+
+    # a file without a hash cannot be checked: it stops too, unless it is let in by name
+    old = _model_file(tmp_path / "model_old.parquet", points_file, "model:old", meta={"min_sep": 0.005})
+    assert score.main([str(classical), str(old)] + base) == 2
+    text = capsys.readouterr().out
+    assert "WARNING: OTHER POINTS" in text and "no points_id" in text and "--allow-no-id" in text
+    assert score.main([str(classical), str(old)] + base + ["--allow-no-id"]) == 0
+    text = capsys.readouterr().out
+    assert "NOTE" in text and "no points_id" in text and "Rayleigh floor" in text and "1 of 2 candidates" in text
+    assert "WARNING" not in text
+    # with the hash let go, the rows are still compared; another catalogue period counts as other points
+    wrong = _model_file(tmp_path / "model_wrong.parquet", points_file, "model:wrong", meta={}, shift=0.01)
+    assert score.main([str(classical), str(wrong)] + base + ["--allow-no-id"]) == 2
+    assert "another catalogue period" in capsys.readouterr().out
+    # the same file two times: the rows repeat
+    assert score.main([str(classical), str(classical)] + base) == 0
+    assert "WARNING: NOT LIKE FOR LIKE" in capsys.readouterr().out
+    # without --points: the rows of the methods are still compared
+    assert score.main([str(classical), str(stale), "--no-classes", "--fig", "none"]) == 0
+    assert "WARNING: NOT LIKE FOR LIKE" in capsys.readouterr().out
+
+
+def test_figure_shows_the_stars_per_n(points_file, tmp_path, capsys):
+    classical = tmp_path / "c.parquet"
+    assert run_points.main(["--points", str(points_file), "--methods", "nifty_ls", "--no-warm-up", "--out", str(classical)]) == 0
+    assert score.main([str(classical), "--points", str(points_file), "--no-classes", "--fig", str(tmp_path / "f.png")]) == 0
+    assert (tmp_path / "f.png").stat().st_size > 5000
+    capsys.readouterr()
 
 
 def test_run_points_goes_on_after_a_stop(points_file, tmp_path, capsys):

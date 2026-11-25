@@ -22,6 +22,17 @@ Two steps.
    each peak (``scores``) and its softmax probability (``probs``); the seconds per star; and two
    confidence numbers for a later false-alarm test (``conf_max_prob``, ``conf_entropy``).
 
+Distinct peaks. Two candidates of one row are at least ``max(--min-sep x f, --min-rayleigh / baseline)``
+apart in frequency; the baseline is the time from the first to the last point of the row. The second
+term is the floor of the classical peak picker (``period/peaks.py``: 3 / baseline, about 0.012 cycles
+per day for a 250-day window). Without it the model could give ten candidates within a few per cent of
+one long period, where a classical tool has room for one: "the first k candidates" would not mean the
+same on the two sides. The relative term (0.5 %) is wider than the classical one (0.1 %), so the model's
+rule is never the looser one. ``--min-rayleigh 0`` switches the floor off (the rule before this was added).
+
+Every candidates file carries ``points_id`` in its notes: a hash of the points it was made from.
+``period.score --points FILE`` works out the same hash from the points file and stops when they differ.
+
 Normalisation (``--norm``). The encoder was trained on light curves standardised per band with the median
 and the scatter of the WHOLE light curve. Here the model may only use the chosen points, so the statistics
 come from them:
@@ -52,6 +63,7 @@ the command stop there too. The job script always sets ``--strict-points``.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import sys
@@ -73,6 +85,8 @@ from experiments.windows import grid_starts
 META_KEY = "period_meta"  # the same key as period/io.py
 DEFAULT_NS = ("16", "24", "32", "48", "64", "96", "128", "all")
 OUT_DIR = "experiments/results/period_windows"
+#: The relative distance between two peaks in ``period/peaks.py`` (MIN_REL). Keep the two alike.
+CLASSICAL_MIN_REL = 1e-3
 #: The settings that fix the points. A points file made with other values is not reused.
 POINT_KEYS = ("data", "split", "surveys", "window", "stride", "ns", "cap", "seed", "max_stars", "min_points")
 
@@ -173,6 +187,20 @@ def read_parquet(path) -> tuple[list[dict], dict]:
     return table.to_pylist(), json.loads(meta[META_KEY.encode()]) if META_KEY.encode() in meta else {}
 
 
+def points_id(rows: list[dict]) -> str:
+    """A hash of the points of all rows: the stars, the N labels and every time, magnitude, error and band,
+    in file order. ``period.points.points_id`` works out the same value from the file (keep the two alike).
+    A candidates file carries it, so the scoring can tell which points the file was made from."""
+    h = hashlib.sha1()
+    for key in ("gaia_id", "n_obs"):
+        h.update("\n".join(str(r[key]) for r in rows).encode() + b"\0")
+    h.update(np.array([len(r["mjd"]) for r in rows], dtype="<i8").tobytes())
+    for key in ("mjd", "mag", "mag_err"):
+        h.update(np.array([x for r in rows for x in r[key]], dtype="<f8").tobytes())
+    h.update("\n".join(b for r in rows for b in r["band"]).encode())
+    return h.hexdigest()[:16]
+
+
 def build_points(data: str, split: str, surveys, window: float, stride: float, ns, cap: int, seed: int,
                  max_stars: int | None, min_points: int) -> list[dict]:  # fmt: skip
     """The rows of the points file for one split of one data root."""
@@ -218,12 +246,24 @@ def frame_of(row: dict, norm: str = "points") -> tuple:
     return rec.t, rec.y, rec.band, rec.err
 
 
-def top_peaks(logits: torch.Tensor, layer, k: int = 10, min_sep: float = 0.005, local: int = 5):
+def row_baseline(row: dict) -> float:
+    """Days from the first to the last point of a row (what ``period/`` uses for its grid and its peaks)."""
+    return float(max(row["mjd"]) - min(row["mjd"])) if len(row["mjd"]) else 0.0
+
+
+def top_peaks(logits: torch.Tensor, layer, k: int = 10, min_sep: float = 0.005, local: int = 5,
+              baseline=None, min_rayleigh: float = 3.0):  # fmt: skip
     """The ``k`` best distinct peaks of the logits ``[B, K]``, best first.
 
-    A peak is a local maximum. Peaks are taken from the highest down; a new peak must be at least
-    ``min_sep`` away from every peak already taken, as a relative distance in frequency (0.005 = 10 bins of
-    the default grid). Each peak is refined like ``spectral_frequency(mode="local")``: the softmax centroid
+    A peak is a local maximum. Peaks are taken from the highest down; a new peak must be far enough from
+    every peak already taken. Far enough means both: ``min_sep`` as a relative distance in frequency
+    (0.005 = 10 bins of the default grid), and ``min_rayleigh / baseline`` cycles per day, the floor of the
+    classical picker (``period/peaks.py``). ``baseline``: days per row ``[B]``, or one number; None or 0 =
+    no floor. The floor is the wider term for periods above about ``baseline x min_sep / min_rayleigh``
+    (0.4 d for 250 days). With a floor, the rule of the classical picker is then checked once more on the
+    refined frequencies (``max(0.001 x f, floor)``), because refining can move two peaks towards each
+    other: a peak that fails is dropped and the next one moves up. For this, ``2 k`` peaks are picked
+    first. Each peak is refined like ``spectral_frequency(mode="local")``: the softmax centroid
     of the logits within ``local`` bins of the peak. The first peak is the argmax, so its period is the one
     ``mode="local"`` gives.
 
@@ -241,12 +281,21 @@ def top_peaks(logits: torch.Tensor, layer, k: int = 10, min_sep: float = 0.005, 
     work = torch.where(is_max, lg, lg.new_tensor(float("-inf")))
     sep = max(1, int(math.ceil(math.log1p(min_sep) / layer.step - 1e-9)))
     bins = torch.arange(n_bins, device=lg.device)
+    freq = torch.exp(layer.log_f0 + layer.step * bins.double())  # cycles per day at each bin
+    floor = torch.zeros(n_rows, dtype=torch.float64, device=lg.device)
+    if baseline is not None and min_rayleigh > 0:
+        base = torch.as_tensor(baseline, dtype=torch.float64, device=lg.device).expand(n_rows)
+        floor = torch.where(base > 0, min_rayleigh / base.clamp_min(1e-12), floor)
+    recheck = bool((floor > 0).any())
+    k_out, k = k, (2 * k if recheck else k)  # spare peaks for the ones the second check drops
     picked, found = [], []
     for _ in range(k):
         v, am = work.max(-1)
         picked.append(am)
         found.append(torch.isfinite(v))
-        work = work.masked_fill((bins[None] - am[:, None]).abs() < sep, float("-inf"))
+        near = (bins[None] - am[:, None]).abs() < sep
+        near |= (freq[None] - freq[am][:, None]).abs() < floor[:, None]
+        work = work.masked_fill(near, float("-inf"))
     am, ok = torch.stack(picked, 1), torch.stack(found, 1)  # [B, k]
     offs = torch.arange(-local, local + 1, device=lg.device)
     pos = (am[..., None] + offs).clamp(0, n_bins - 1)  # [B, k, 2 local + 1]
@@ -256,9 +305,19 @@ def top_peaks(logits: torch.Tensor, layer, k: int = 10, min_sep: float = 0.005, 
     raw = am[..., None] + offs
     inside = (raw >= 0) & (raw < n_bins)  # a bin past the edge of the grid is not counted twice
     peak_mass = (prob[:, None, :].expand(-1, k, -1).gather(2, pos) * inside).sum(-1)
+    out = [period, lg.gather(1, am).double(), prob.gather(1, am).double(), peak_mass.double()]
+    if recheck:  # the classical rule on the refined frequencies, best first
+        f = 1.0 / period
+        keep = torch.zeros_like(ok)
+        for j in range(k):
+            need = torch.maximum(CLASSICAL_MIN_REL * torch.maximum(f[:, j : j + 1], f[:, :j]), floor[:, None])
+            far = ((f[:, j : j + 1] - f[:, :j]).abs() >= need) | ~keep[:, :j]
+            keep[:, j] = ok[:, j] & far.all(1)
+        order = torch.argsort((~keep).int(), dim=1, stable=True)[:, :k_out]  # the kept peaks first, in their order
+        ok = keep.gather(1, order)
+        out = [x.gather(1, order) for x in out]
     nan = float("nan")
-    return (period.masked_fill(~ok, nan), lg.gather(1, am).double().masked_fill(~ok, nan),
-            prob.gather(1, am).double().masked_fill(~ok, nan), peak_mass.double().masked_fill(~ok, nan))  # fmt: skip
+    return tuple(x.masked_fill(~ok, nan) for x in out)
 
 
 def candidates_schema():
@@ -284,7 +343,8 @@ def _sync(dev) -> None:
 
 @torch.no_grad()
 def model_candidates(ckpt, rows: list[dict], k: int = 10, min_sep: float = 0.005, norm: str = "points",
-                     batch_size: int = 64, dev="cpu", method: str | None = None, keep_tokens: list | None = None):  # fmt: skip
+                     batch_size: int = 64, dev="cpu", method: str | None = None, keep_tokens: list | None = None,
+                     min_rayleigh: float = 3.0):  # fmt: skip
     """Run the encoder of ``ckpt`` on the rows of a points file. Returns ``(candidate rows, notes)``.
 
     ``keep_tokens``: a list that gets ``(row index, values, positions)`` of every row as the encoder saw it
@@ -301,6 +361,7 @@ def model_candidates(ckpt, rows: list[dict], k: int = 10, min_sep: float = 0.005
     for lo in range(0, len(order), batch_size):
         ids = order[lo : lo + batch_size]
         tokens = spec.tokens([frame_of(rows[i], norm) for i in ids]).to(dev)
+        base = torch.tensor([row_baseline(rows[i]) for i in ids], dtype=torch.float64, device=dev)
         if keep_tokens is not None:
             for j, i in enumerate(ids):
                 real = ~tokens.pad_mask[j]
@@ -313,7 +374,7 @@ def model_candidates(ckpt, rows: list[dict], k: int = 10, min_sep: float = 0.005
             enc.encode([tokens])
             layer = spectral_layers(enc, ran=True)[0]
             logits = layer.last_logits.float()
-            periods, logit, prob, mass = (x.cpu().numpy() for x in top_peaks(logits, layer, k, min_sep))
+            periods, logit, prob, mass = (x.cpu().numpy() for x in top_peaks(logits, layer, k, min_sep, baseline=base, min_rayleigh=min_rayleigh))
             _sync(dev)
             seconds = (time.perf_counter() - t0) / len(ids)
         first = False
@@ -331,7 +392,8 @@ def model_candidates(ckpt, rows: list[dict], k: int = 10, min_sep: float = 0.005
                 conf_entropy=float(entropy[j]), below_min_tokens=bool(row["n_points"] < cfg.min_tokens),
                 window_start=row["window_start"], survey=row["survey"],
             )  # fmt: skip
-    notes = dict(ckpt=str(ckpt), method=method, step=meta.step, norm=norm, k=k, min_sep=min_sep, p_min=layer.p_min,
+    notes = dict(ckpt=str(ckpt), method=method, step=meta.step, norm=norm, k=k, min_sep=min_sep,
+                 min_rayleigh=min_rayleigh, points_id=points_id(rows), p_min=layer.p_min,
                  p_max=layer.p_max, n_bins=layer.n_bins, min_tokens=cfg.min_tokens, max_tokens=cfg.max_tokens,
                  ckpt_window=cfg.window, device=str(dev), refine=True)  # fmt: skip
     return out, notes
@@ -359,6 +421,7 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--k", type=int, default=10, help="candidates per row")
     p.add_argument("--min-sep", type=float, default=0.005, help="smallest relative distance in frequency between two peaks")
+    p.add_argument("--min-rayleigh", type=float, default=3.0, help="also at least this many times 1 / baseline apart, in cycles per day (the floor of the classical peak picker); 0 = no floor")
     p.add_argument("--norm", default="points", choices=("points", "pooled"), help="see the text at the top of this file")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--out-dir", default=OUT_DIR)
@@ -402,7 +465,7 @@ def main(argv=None):
             p.error("no data root: give --data or --ckpts")
         t0 = time.time()
         rows = build_points(data, a.split, surveys, a.window, a.stride, a.ns, a.cap, a.seed, a.max_stars, a.min_points)
-        meta = dict(want, command=" ".join(sys.argv), p_min=0.02, p_max=500.0)
+        meta = dict(want, command=" ".join(sys.argv), p_min=0.02, p_max=500.0, points_id=points_id(rows))
         write_parquet(points_path, rows, points_schema(), meta)
         print(f"points   wrote {points_path}: {len(rows)} rows, {len({r['gaia_id'] for r in rows})} stars, {time.time() - t0:.0f} s", flush=True)
     for label in dict.fromkeys(r["n_obs"] for r in rows):
@@ -412,7 +475,7 @@ def main(argv=None):
     written = [str(points_path)]
     for ck in a.ckpts:
         t0 = time.time()
-        cands, notes = model_candidates(ck, rows, a.k, a.min_sep, a.norm, a.batch_size, dev)
+        cands, notes = model_candidates(ck, rows, a.k, a.min_sep, a.norm, a.batch_size, dev, min_rayleigh=a.min_rayleigh)
         if abs(notes["ckpt_window"] - float(rows[0]["window"] if rows else a.window)) > 1e-6:
             print(f"NOTE: {ck} was trained on windows of {notes['ckpt_window']:g} d; the points are from windows of {rows[0]['window']:g} d", flush=True)
         tag = points_path.stem[len("points_"):] if points_path.stem.startswith("points_") else points_path.stem

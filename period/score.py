@@ -39,6 +39,24 @@ The sparse test. When the rows carry an N (the column ``n_obs``, written by
   e. timing
 ``--fig FILE.png`` draws table a (default with ``--out X.json``: ``X.png``).
 
+Like for like. The sparse test is only fair when every method got the same
+points. So, with ``--points FILE``:
+  * every candidates file must have been made from this points file. The notes
+    of a candidates file carry ``points_id``, a hash of the points it was made
+    from; it is compared with the hash of FILE. Rows that are not in FILE, or
+    that have another catalogue period, count as "other points" too. A file
+    from other points STOPS the command (exit 2). So does a file with no
+    ``points_id`` at all, because the same stars with another draw of the
+    points would look the same; ``--allow-no-id`` accepts such a file with a
+    NOTE. ``--mismatch skip`` leaves
+    such a file out, makes the tables of the others and ends with exit 3;
+    ``--mismatch keep`` scores it anyway.
+  * every method should have a row for every (star, N) of FILE. A method with
+    fewer rows gets a WARNING and its own counts; ``--common`` keeps only the
+    (star, N) rows that every method has.
+Without ``--points`` only the second check runs, against the rows of all
+methods together.
+
     python -m period.score period/results/classical_test_ZTF.parquet \
         experiments/results/period_windows/model_enc_o3_ph_test_ZTF.parquet \
         --points experiments/results/period_windows/points_test_ZTF.parquet --out period/results/sparse.json
@@ -248,6 +266,125 @@ def by_n_class_rows(table, tol: float, ks, field: str, top: int) -> list[dict]:
     return rows
 
 
+def check_files(paths, points_path, allow_no_id: bool = False) -> dict:
+    """Was every candidates file made from the points file ``points_path``?
+
+    Returns ``{"points": path, "points_id": hash, "files": [one dict per given
+    path]}``. A folder of pieces counts as one file. Per file:
+
+        points_id   the hash in its notes ("" when it has none)
+        same_id     True, False, or None when the file has no hash
+        rows        its rows with an N
+        not_in_points   rows whose (star, N) is not in the points file
+        other_period    rows whose catalogue period is not the one of the points file
+        problems    the reasons why the file is from other points, or cannot be
+                    shown to be from these points (empty = fine). A file with
+                    no hash is a problem unless ``allow_no_id``; then it is a note.
+        notes       things that could not be checked, or that differ in a way
+                    that matters less
+    """
+    import pyarrow.parquet as pq
+
+    from period.io import expand_paths, read_meta
+    from period.points import points_id
+
+    want = points_id(points_path)
+    ref = pq.read_table(str(points_path), columns=["gaia_id", "n_obs", "period_true"]).to_pydict()
+    p_true = {(str(g), str(n)): p for g, n, p in zip(ref["gaia_id"], ref["n_obs"], ref["period_true"])}
+    files = []
+    for given in paths:
+        ids, methods, n_rows, extra, other, old_rule = set(), [], 0, 0, 0, False
+        for path in expand_paths([given]):
+            meta = read_meta(path)
+            ids.add(str(meta.get("points_id") or ""))
+            old_rule |= "min_sep" in meta and not meta.get("min_rayleigh")
+            names = pq.read_schema(str(path)).names
+            cols = pq.read_table(str(path), columns=[c for c in ("gaia_id", "method", "period_true", "n_obs")
+                                                     if c in names]).to_pydict()
+            for i, (g, m, p) in enumerate(zip(cols["gaia_id"], cols["method"], cols["period_true"])):
+                label = (cols["n_obs"][i] if "n_obs" in cols else "") or ""
+                if m not in methods:
+                    methods.append(m)
+                if not label:
+                    continue
+                n_rows += 1
+                q = p_true.get((str(g), str(label)))
+                if q is None:
+                    extra += 1
+                elif p is None or abs(p - q) > 1e-9 * max(abs(q), 1.0):
+                    other += 1
+        known = sorted(i for i in ids if i)
+        same = None if not known else (known == [want] and "" not in ids)
+        problems, notes = [], []
+        if known and known != [want]:
+            problems.append(f"its notes say points_id {', '.join(known)}; the points file has {want}")
+        if extra:
+            problems.append(f"{extra} of its {n_rows} rows are for a (star, N) that is not in the points file")
+        if other:
+            problems.append(f"{other} of its {n_rows} rows have another catalogue period than the points file")
+        if "" in ids and n_rows:
+            text = ("no points_id in its notes (an older file, or another tool): only the stars, the N "
+                    "and the catalogue periods of its rows could be compared with the points file")
+            if allow_no_id:
+                notes.append(text)
+            else:  # the same stars with another draw of the points would pass the row check
+                problems.append(text + ", so it cannot be shown that it was made from these points "
+                                "(make the file again, or accept it with --allow-no-id)")
+        if old_rule:
+            notes.append("made without the Rayleigh floor between peaks (--min-rayleigh): its candidates after "
+                         "the first can be closer together than the classical ones, so k > 1 favours it")
+        files.append({"file": str(given), "methods": methods, "points_id": ", ".join(known), "same_id": same,
+                      "rows": n_rows, "not_in_points": extra, "other_period": other, "problems": problems,
+                      "notes": notes})
+    return {"points": str(points_path), "points_id": want, "files": files}
+
+
+def print_check(check: dict) -> list[dict]:
+    """Print the result of :func:`check_files`. Returns the files with a problem."""
+    bad = [f for f in check["files"] if f["problems"]]
+    n_ok = sum(1 for f in check["files"] if f["same_id"] and not f["problems"])
+    print(f"Like for like: points file {check['points']} (points_id {check['points_id']}). "
+          f"{n_ok} of {len(check['files'])} candidates file(s) carry this points_id.")
+    for f in check["files"]:
+        for text in f["problems"]:
+            print(f"WARNING: OTHER POINTS: {f['file']} ({', '.join(f['methods'])}): {text}.")
+        for text in f["notes"]:
+            print(f"NOTE: {f['file']} ({', '.join(f['methods'])}): {text}.")
+    return bad
+
+
+def row_check(table, reference: set | None = None) -> dict:
+    """Does every method have the same (star, N) rows?
+
+    ``reference``: the (star, N) pairs every method should have (the rows of
+    the points file). None = the pairs of all methods together. Returns
+    ``{"reference_rows", "same", "common_rows", "methods": [per method: rows,
+    missing, twice, missing_by_n]}``. ``twice``: rows that repeat a (star, N)
+    of the same method (a file given two times).
+    """
+    per: dict = {}
+    twice: dict = {}
+    for g, n, m in zip(table["gaia_id"], table["n_obs"], table["method"]):
+        keys = per.setdefault(m, set())
+        if (g, n) in keys:
+            twice[m] = twice.get(m, 0) + 1
+        keys.add((g, n))
+    ref = set(reference) if reference is not None else set().union(*per.values()) if per else set()
+    common = set(ref)
+    rows = []
+    for m, keys in per.items():
+        common &= keys
+        missing = ref - keys
+        by_n: dict = {}
+        for _, n in missing:
+            by_n[n] = by_n.get(n, 0) + 1
+        rows.append({"method": m, "rows": len(keys), "missing": len(missing), "twice": twice.get(m, 0),
+                     "missing_by_n": by_n})
+    same = all(r["missing"] == 0 and r["twice"] == 0 for r in rows)
+    return {"reference_rows": len(ref), "same": same, "common_rows": len(common), "methods": rows,
+            "common": common}
+
+
 def pivot(rows: list[dict], keys=("strict@1", "ratio@1"), by: str = "N") -> list[dict]:
     """One row per method, one column per N; a cell is "strict@1/ratio@1"."""
     out: dict = {}
@@ -316,6 +453,15 @@ def draw_top1(rows: list[dict], path, tol: float) -> None:
     labels = list(dict.fromkeys(r["N"] for r in rows))
     x = {label: i for i, label in enumerate(labels)}
     methods = list(dict.fromkeys(r["method"] for r in rows))
+    # the number of stars under each N; a range when the methods do not have the same stars
+    ticks, uneven = [], False
+    for label in labels:
+        n = [r["n"] for r in rows if r["N"] == label and r["method"] != metrics.RANDOM]
+        if n and min(n) != max(n):
+            uneven = True
+            ticks.append(f"{label}\n{min(n)} to {max(n)} stars")
+        else:
+            ticks.append(f"{label}\n{n[0] if n else 0} stars")
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), sharey=True)
     for ax, key, title in zip(axes, ("strict@1", "ratio@1"),
                               ("the period itself", "also half, double and other small ratios")):
@@ -333,7 +479,7 @@ def draw_top1(rows: list[dict], path, tol: float) -> None:
                     ms=6, lw=2, ls=style, label=m)
             named += 1
         ax.set_title(title, fontsize=10, loc="left")
-        ax.set_xticks(range(len(labels)), labels)
+        ax.set_xticks(range(len(labels)), ticks)
         ax.set_xlabel("observations in the window (N)")
         ax.set_ylim(-0.02, 1.02)
         ax.grid(axis="y", color="#dddcd6", lw=0.6)
@@ -344,6 +490,9 @@ def draw_top1(rows: list[dict], path, tol: float) -> None:
     axes[1].legend(frameon=False, fontsize=8, loc="center left", bbox_to_anchor=(1.01, 0.5))
     fig.suptitle(f"Share of stars whose first candidate is right (within {tol:.1%}), against the number of observations",
                  x=0.01, ha="left", fontsize=12)
+    if uneven:
+        fig.text(0.01, -0.02, "WARNING: the methods do not all have the same stars (see the table of rows per "
+                 "method). The lines are not like for like.", ha="left", va="top", fontsize=9, color="#e34948")
     fig.tight_layout()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -358,6 +507,39 @@ def sparse_report(table, args, result: dict) -> None:
     if n_empty:
         print(f"NOTE: {n_empty} rows have no N (whole light curves). They are left out of the tables by N.")
         table = subset(table, [bool(x) for x in table["n_obs"]])
+    reference = None
+    if args.points:
+        from period.points import read_points
+
+        reference = {(r.gaia_id, r.n_obs) for r in read_points(args.points)[0]}
+    rc = row_check(table, reference)
+    common = rc.pop("common")
+    where = "of the points file" if reference is not None else "that any method has"
+    if rc["same"]:
+        print(f"Like for like: every method has the same {rc['reference_rows']} (star, N) rows ({where}).")
+    else:
+        print(f"WARNING: NOT LIKE FOR LIKE. The methods do not all have the same (star, N) rows. "
+              f"There are {rc['reference_rows']} rows {where}; {rc['common_rows']} of them are in every method.")
+        print(metrics.format_table([{"method": r["method"], "rows": r["rows"], "missing": r["missing"],
+                                     "twice": r["twice"],
+                                     "missing by N": ", ".join(f"{k}: {v}" for k, v in sorted(
+                                         r["missing_by_n"].items(), key=lambda kv: n_obs_sort(kv[0]))) or "-"}
+                                    for r in rc["methods"]]))
+        if args.common:
+            keep_rows = [(g, n) in common for g, n in zip(table["gaia_id"], table["n_obs"])]
+            table = subset(table, keep_rows)
+            labels = n_labels(table)
+            print(f"--common: only the {rc['common_rows']} rows that every method has are scored "
+                  f"({sum(keep_rows)} of {len(keep_rows)} candidate rows).")
+            if not labels:
+                print("No row is in every method. Nothing to score.")
+                result["like_for_like_rows"] = rc
+                return
+        else:
+            print("Each method is scored on its own rows, so the numbers of two methods can be for other "
+                  "stars. Use --common to score only the rows that every method has.")
+    rc["common_only"] = bool(args.common and not rc["same"])
+    result["like_for_like_rows"] = rc
     print(f"Sparse test: the rows are grouped by N ({', '.join(labels)}). Each N has its own stars "
           f"(a star needs N points in its window) and its own chance row.")
     result["by_n"] = {f"{tol:g}": by_n_rows(table, tol, args.ks) for tol in args.tols}
@@ -365,8 +547,17 @@ def sparse_report(table, args, result: dict) -> None:
     main_rows = result["by_n"].get(tol_key) or by_n_rows(table, args.class_tol, args.ks)
     print(f"\nFirst candidate against N, tolerance {args.class_tol:.1%}: strict@1 / ratio@1")
     print(metrics.format_table(pivot(main_rows)))
-    counts = {r["N"]: r["n"] for r in main_rows if r["method"] == metrics.RANDOM}
-    print("stars per N: " + ", ".join(f"{k}: {v}" for k, v in counts.items()))
+    stars: dict = {}
+    for r in main_rows:
+        if r["method"] != metrics.RANDOM:
+            stars.setdefault(r["method"], {"method": r["method"]})[r["N"]] = r["n"]
+    per_n = {label: {row.get(label, 0) for row in stars.values()} for label in labels}
+    if all(len(v) == 1 for v in per_n.values()):
+        print("stars per N (the same for every method): " + ", ".join(f"{k}: {min(v)}" for k, v in per_n.items()))
+    else:
+        print("WARNING: stars per N, per method (they differ; a blank cell above means no star):")
+        print(metrics.format_table([{label: row.get(label, 0) if label != "method" else row["method"]
+                                     for label in ["method"] + labels} for row in stars.values()]))
     keep = ["N", "method", "n", "failed"] + [f"{kind}@{k}" for kind in ("strict", "ratio") for k in args.ks]
     for tol, rows in result["by_n"].items():
         print(f"\nRecall at k by N, tolerance {float(tol):.1%} (share of stars)")
@@ -387,7 +578,6 @@ def sparse_report(table, args, result: dict) -> None:
 
     if args.points:
         from period import reference
-        from period.points import read_points
 
         prow, _ = read_points(args.points)
         limits = reference.detection_limits(prow, lo, hi, args.fap)
@@ -446,6 +636,12 @@ def sparse_report(table, args, result: dict) -> None:
         print(f"\nwrote {fig}")
 
 
+def n_obs_sort(label):
+    from period.points import n_obs_key
+
+    return n_obs_key(label)
+
+
 def _write(args, result) -> None:
     if args.out:
         out = Path(args.out)
@@ -475,6 +671,14 @@ def main(argv=None) -> int:
     g = ap.add_argument_group("the sparse test (rows with an N)")
     g.add_argument("--points", default=None,
                    help="the points file: adds the classical detection limit N_min")
+    g.add_argument("--mismatch", default="stop", choices=("stop", "skip", "keep"),
+                   help="with --points, a candidates file made from other points: stop (default, exit 2), "
+                        "skip the file and go on, or keep it in the tables")
+    g.add_argument("--allow-no-id", action="store_true",
+                   help="with --points, accept a candidates file that has no points_id in its notes (a NOTE "
+                        "is printed; its points cannot be checked)")
+    g.add_argument("--common", action="store_true",
+                   help="score only the (star, N) rows that every method has")
     g.add_argument("--fap", type=float, default=0.01, help="false-alarm probability of N_min")
     g.add_argument("--top-classes", type=int, default=6, help="classes in the per-class tables by N")
     g.add_argument("--fig", default=None,
@@ -482,16 +686,37 @@ def main(argv=None) -> int:
                         "with .png. 'none' = no figure")
     args = ap.parse_args(argv)
 
+    check, code = None, 0
+    if args.points:
+        check = check_files(args.files, args.points, args.allow_no_id)
+        bad = print_check(check)
+        if bad and args.mismatch == "stop":
+            print("STOP: the files above were not made from this points file (or cannot be shown to be), so the "
+                  "comparison would not be like for like. Make them again from this points file, or leave them out (--mismatch skip), "
+                  "or score them anyway (--mismatch keep).")
+            return 2
+        if bad and args.mismatch == "skip":
+            names = {f["file"] for f in bad}
+            args.files = [f for f in args.files if str(f) not in names]
+            print(f"--mismatch skip: {len(names)} file(s) left out: {', '.join(sorted(names))}")
+            if not args.files:
+                print("STOP: no candidates file is left.")
+                return 2
+            code = 3  # the tables are made, but not for every file that was given
+        elif bad:
+            print("--mismatch keep: these files stay in the tables. The comparison is NOT like for like.")
     table = read_candidates(args.files)
     n_stars = len(set(table["gaia_id"]))
     print(f"{len(args.files)} file(s), {len(table['method'])} rows, {n_stars} stars, "
           f"{len(_methods(table))} methods")
     result: dict = {"files": [str(f) for f in args.files]}
+    if check is not None:
+        result["like_for_like"] = dict(check, mismatch=args.mismatch)
 
     if n_labels(table):
         sparse_report(table, args, result)
         _write(args, result)
-        return 0
+        return code
 
     result["recall"] = recall_blocks(table, args.tols, args.ks)
     for tol, rows in result["recall"].items():
@@ -548,7 +773,7 @@ def main(argv=None) -> int:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(result, indent=1))
         print(f"\nwrote {out}")
-    return 0
+    return code
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
-"""Reference methods and the classical detection limit (numpy only).
+"""Reference methods and the classical detection limit (numpy; one method can use finufft).
 
-Three things that help to read the scores of the sparse test:
+Four things that help to read the scores of the sparse test:
 
 ``ls_double``
     Lomb-Scargle puts HALF the period first for an eclipsing binary, because
@@ -8,6 +8,12 @@ Three things that help to read the scores of the sparse test:
     that test: take the first Lomb-Scargle candidate P0, fold the points at
     2 x P0 and compare the two halves of the double cycle. If they differ by
     more than their errors, the answer is 2 x P0. See :func:`halves_differ`.
+
+``ls_offset`` (numpy, and finufft for speed when it is there)
+    Lomb-Scargle for several bands: one sinusoid for all bands and one free
+    offset per band, fitted together at every trial frequency (the shared
+    model of VanderPlas & Ivezic 2015 in its simplest form). A band may have
+    any number of points. See :func:`offset_ls_power`.
 
 ``prior`` and ``prior_class``
     No light curve at all. The candidates are the most common periods of the
@@ -134,6 +140,114 @@ def ls_double(periods, scores, t, y, e, threshold: float = DOUBLE_THRESHOLD, p_m
         periods = np.concatenate([[2.0 * p0], periods])[: periods.size]
         scores = np.concatenate([[scores[0]], scores])[: scores.size]
     return periods, scores, info
+
+
+# --- ls_offset ----------------------------------------------------------------
+
+#: The fit has 2 + (number of bands) free numbers. It needs this many points more.
+OFFSET_SPARE = 1
+
+
+def _trig_sums(t: np.ndarray, weights: np.ndarray, grid, mult: int = 1, eps: float = 1e-10) -> np.ndarray:
+    """``Sum_j weights[i, j] exp(2 pi i mult f_k t_j)`` for every frequency ``f_k`` of an even grid.
+
+    One fast transform (finufft, type 1) in place of a table of cos and sin of size
+    frequencies x points. ``weights``: ``[rows, points]``. Returns ``[rows, grid.n]``, complex.
+    """
+    import finufft
+
+    half = grid.n // 2
+    x = np.mod(2.0 * np.pi * mult * grid.df * t + np.pi, 2.0 * np.pi) - np.pi
+    shift = np.exp(2j * np.pi * mult * (grid.f_min + half * grid.df) * t)
+    c = np.ascontiguousarray(weights * shift[None, :], dtype=np.complex128)
+    # one thread: the problem is small, and more threads only cost time
+    out = finufft.nufft1d1(x, c, grid.n, isign=1, eps=eps, nthreads=1)  # modes -half ... n - half - 1
+    return np.atleast_2d(out)
+
+
+def offset_ls_power(bands: dict, frequency, chunk: int = 1 << 21, fast: bool = True) -> np.ndarray:
+    """Lomb-Scargle power with one free offset per band, at every trial frequency.
+
+    The model at one trial frequency f is ``offset[band] + a cos(2 pi f t) + b sin(2 pi f t)``:
+    one sinusoid for all bands, one offset for each band, all fitted together by weighted least
+    squares (weights ``1 / err^2``). The power is the share of the chi2 around the band means
+    that the sinusoid takes away, between 0 and 1.
+
+    Why not take each band's mean off first (``period.points.merge_bands``)? With a few points in
+    a band that mean is noisy and it holds part of the signal: the points do not cover the cycle
+    evenly, so their mean is not the mean of the star. Taking it off removes signal. Here the
+    offsets are free numbers of the fit at every frequency, so no signal is lost. With many points
+    per band the two give the same answer.
+
+    It assumes the same amplitude and phase in every band (as ``merge_bands`` does). A band with
+    one point only fixes its own offset and adds nothing. There is no smallest number of points
+    per band; the row as a whole needs 3 points more than it has bands.
+
+    Args:
+        bands: ``{band: (mjd, mag, err)}``.
+        frequency: A :class:`period.grid.FreqGrid`, or an array of frequencies in cycles per day.
+        chunk: Array input: about how many (frequency, point) pairs are worked on at one time.
+        fast: With a FreqGrid, use the fast transform of finufft (the library under nifty-ls).
+            False, or an array, or no finufft: plain numpy, the same numbers, about 100 times
+            slower.
+    """
+    use = [v for v in bands.values() if v[0].size]
+    if not use:
+        raise ValueError("no points")
+    t = np.concatenate([v[0] for v in use]).astype(np.float64)
+    y = np.concatenate([v[1] for v in use]).astype(np.float64)
+    w = 1.0 / np.square(np.concatenate([v[2] for v in use]).astype(np.float64))
+    if t.size < len(use) + 2 + OFFSET_SPARE:
+        raise ValueError(f"{t.size} points in {len(use)} band(s): the fit needs at least {len(use) + 2 + OFFSET_SPARE}")
+    member = np.zeros((t.size, len(use)))  # [point, band]: 1 where the point is of the band
+    start = 0
+    for j, v in enumerate(use):
+        member[start : start + v[0].size, j] = 1.0
+        start += v[0].size
+    w_band = w @ member
+    y = y - member @ ((w * y) @ member / w_band)  # the weighted band means off: Sum_band w y = 0
+    chi2_0 = float(np.sum(w * y * y))
+    t = t - t.min()
+    wm = member * w[:, None]
+
+    def power_of(cc, ss, cs, yc, ys):
+        det = cc * ss - cs * cs
+        ok = det > 1e-10 * cc * ss + 1e-300
+        with np.errstate(all="ignore"):
+            part = (ss * yc * yc + cc * ys * ys - 2.0 * cs * yc * ys) / np.where(ok, det, 1.0)
+        return np.clip(np.where(ok, part, 0.0) / chi2_0, 0.0, 1.0)
+
+    is_grid = hasattr(frequency, "df") and hasattr(frequency, "f_min")
+    if is_grid and not chi2_0 > 0:
+        return np.zeros(frequency.n)
+    if is_grid and fast:
+        try:
+            one = _trig_sums(t, np.concatenate([wm.T, (w * y)[None, :]]), frequency)  # per band, and with y
+            two = _trig_sums(t, w[None, :], frequency, mult=2)[0]  # cos and sin of twice the angle
+        except ImportError:
+            one = None
+        if one is not None:
+            band, with_y, total = one[:-1], one[-1], float(w.sum())
+            # cos^2 = (1 + cos 2x) / 2, sin^2 = (1 - cos 2x) / 2, cos sin = sin 2x / 2; then the band offsets out
+            cc = 0.5 * (total + two.real) - np.sum(band.real**2 / w_band[:, None], 0)
+            ss = 0.5 * (total - two.real) - np.sum(band.imag**2 / w_band[:, None], 0)
+            cs = 0.5 * two.imag - np.sum(band.real * band.imag / w_band[:, None], 0)
+            return power_of(cc, ss, cs, with_y.real, with_y.imag)
+    frequency = np.asarray(frequency.frequency if is_grid else frequency, dtype=np.float64)
+    power = np.zeros(frequency.size)
+    if not chi2_0 > 0:
+        return power
+    step = max(1, int(chunk // t.size))
+    for lo in range(0, frequency.size, step):
+        arg = 2.0 * np.pi * frequency[lo : lo + step, None] * t[None, :]
+        c, s = np.cos(arg), np.sin(arg)
+        c_band, s_band = c @ wm, s @ wm  # [frequency, band]: Sum_band w cos, Sum_band w sin
+        # The sums of the fit with the band offsets taken out of cos and sin.
+        cc = (c * c) @ w - np.sum(c_band * c_band / w_band, -1)
+        ss = (s * s) @ w - np.sum(s_band * s_band / w_band, -1)
+        cs = (c * s) @ w - np.sum(c_band * s_band / w_band, -1)
+        power[lo : lo + step] = power_of(cc, ss, cs, c @ (w * y), s @ (w * y))
+    return power
 
 
 # --- priors -------------------------------------------------------------------

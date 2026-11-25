@@ -20,6 +20,7 @@ Notes about the file are in the parquet metadata under ``period_meta``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -97,6 +98,30 @@ def read_points(path: str | Path) -> tuple[list[PointRow], dict]:
         ))
     meta = table.schema.metadata or {}
     return rows, json.loads(meta[META_KEY]) if META_KEY in meta else {}
+
+
+def points_id(path: str | Path) -> str:
+    """A hash of the points of a points file: the stars, the N labels and every
+    time, magnitude, error and band, in file order.
+
+    ``experiments.eval.period_windows.points_id`` works out the same value from
+    its rows and puts it in the notes of the model's candidates file.
+    ``period.run_points`` puts this one in the notes of the classical file. So
+    ``period.score`` can tell whether a candidates file was made from the
+    points file it is scored with. Keep the two functions alike.
+    """
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(str(path), columns=["gaia_id", "n_obs", "mjd", "mag", "mag_err", "band"])
+    h = hashlib.sha1()
+    for key in ("gaia_id", "n_obs"):
+        h.update("\n".join(str(x) for x in table.column(key).to_pylist()).encode() + b"\0")
+    lists = {key: table.column(key).combine_chunks() for key in ("mjd", "mag", "mag_err", "band")}
+    h.update(np.asarray(lists["mjd"].value_lengths().to_numpy(zero_copy_only=False), dtype="<i8").tobytes())
+    for key in ("mjd", "mag", "mag_err"):
+        h.update(np.asarray(lists[key].flatten().to_numpy(zero_copy_only=False), dtype="<f8").tobytes())
+    h.update("\n".join(lists["band"].flatten().to_pylist()).encode())
+    return h.hexdigest()[:16]
 
 
 def merge_bands(bands: dict[str, Band]) -> dict[str, Band]:
