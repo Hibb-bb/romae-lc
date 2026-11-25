@@ -3,10 +3,13 @@
     python -m period.check_gpu            # prints what works
     python -m period.check_gpu --shell    # the last line is for a shell: eval it
 
-Three checks: cupy sees a GPU; cuPeriod runs GLS and PDM with backend "gpu";
-nifty-ls runs with its cufinufft backend. With ``--shell`` the last line is
-``CUPERIOD_GPU=1 NIFTY_GPU=0`` (1 = works), so a job script can fall back to
-the CPU for the tool that does not work.
+Checks: cupy sees a GPU; cuPeriod runs GLS and PDM with backend "gpu";
+nifty-ls runs with its cufinufft backend. nifty-ls has two GPU backends and
+each is checked alone: ``cufinufft`` (one Fourier term: ``nifty_ls``,
+``nifty_ls_mb``) and ``cufinufft_chi2`` (two or three terms: ``nifty_ls_n2``,
+``nifty_ls_n3``). With ``--shell`` the last line is
+``CUPERIOD_GPU=1 NIFTY_GPU=1 NIFTY_CHI2_GPU=0`` (1 = works), so a job script
+can fall back to the CPU for just the part that does not work.
 """
 
 from __future__ import annotations
@@ -56,12 +59,13 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     has_gpu = check_cupy()
     cup_ok = check_methods(["gls", "pdm"], "cuPeriod") if has_gpu else False
-    nifty_ok = check_methods(["nifty_ls", "nifty_ls_n2"], "nifty-ls") if has_gpu else False
+    nifty_ok = check_methods(["nifty_ls"], "nifty-ls") if has_gpu else False
+    chi2_ok = check_methods(["nifty_ls_n2"], "nifty-ls") if has_gpu else False
     if not has_gpu:
         print("no GPU: both tools must run on the CPU")
     if "--shell" in argv:
-        print(f"CUPERIOD_GPU={int(cup_ok)} NIFTY_GPU={int(nifty_ok)}")
-    return 0 if (cup_ok and nifty_ok) else 1
+        print(f"CUPERIOD_GPU={int(cup_ok)} NIFTY_GPU={int(nifty_ok)} NIFTY_CHI2_GPU={int(chi2_ok)}")
+    return 0 if (cup_ok and nifty_ok and chi2_ok) else 1
 
 
 if __name__ == "__main__":

@@ -27,6 +27,21 @@ Tables:
      each tolerance, and how many stars have such a period
   6. (with --fold) how tight the fold at the first candidate is, compared
      with the fold at the catalogue period; this reads the light curves
+
+The sparse test. When the rows carry an N (the column ``n_obs``, written by
+``period.run_points`` and by the model), the tables are grouped by N instead:
+  a. the first candidate against N, one row per method (strict / with ratios)
+  b. recall at k per method and N, one block per tolerance, with the chance row
+  c. the same per class, for the classes with the most stars
+  d. with ``--points FILE``: the classical detection limit N_min of every row
+     (``period/reference.py``), and the recall of every method on the rows
+     with N < N_min and on the rows with N >= N_min
+  e. timing
+``--fig FILE.png`` draws table a (default with ``--out X.json``: ``X.png``).
+
+    python -m period.score period/results/classical_test_ZTF.parquet \
+        experiments/results/period_windows/model_enc_o3_ph_test_ZTF.parquet \
+        --points experiments/results/period_windows/points_test_ZTF.parquet --out period/results/sparse.json
 """
 
 from __future__ import annotations
@@ -186,6 +201,241 @@ def fold_rows(table, root: str, split: str, surveys, n_bins: int = 10) -> list[d
     return rows
 
 
+# --- the sparse test: tables by N ----------------------------------------------
+
+
+def n_labels(table) -> list[str]:
+    """The N labels of the rows, in order: numbers, then "all". Empty when no row has one."""
+    from period.points import n_obs_key
+
+    return sorted({x for x in table.get("n_obs", []) if x}, key=n_obs_key)
+
+
+def subset(table: dict, mask) -> dict:
+    """The rows of a candidates table where ``mask`` is True."""
+    mask = np.asarray(mask, dtype=bool)
+    n = mask.size
+    out = {}
+    for key, col in table.items():
+        if key == "file_meta" or len(col) != n:
+            out[key] = col
+        elif isinstance(col, np.ndarray):
+            out[key] = col[mask]
+        else:
+            out[key] = [x for x, keep in zip(col, mask) if keep]
+    return out
+
+
+def by_n_rows(table, tol: float, ks) -> list[dict]:
+    """Recall at k per (N, method); after the methods of each N, the chance row of the same stars."""
+    labels = np.asarray(table["n_obs"], dtype=object)
+    rows = []
+    for label in n_labels(table):
+        for r in metrics.recall_table(subset(table, labels == label), tol=tol, ks=ks):
+            rows.append({"N": label, **r})
+    return rows
+
+
+def by_n_class_rows(table, tol: float, ks, field: str, top: int) -> list[dict]:
+    """Recall at k per (class, N, method) for the ``top`` classes with the most stars."""
+    classes = np.asarray(table[field], dtype=object)
+    stars = metrics.unique_stars(table)
+    names, counts = np.unique(classes[stars].astype(str), return_counts=True)
+    rows = []
+    for c in names[np.argsort(-counts, kind="stable")][:top]:
+        for r in by_n_rows(subset(table, classes == c), tol, ks):
+            rows.append({"class": c or "(none)", **r})
+    return rows
+
+
+def pivot(rows: list[dict], keys=("strict@1", "ratio@1"), by: str = "N") -> list[dict]:
+    """One row per method, one column per N; a cell is "strict@1/ratio@1"."""
+    out: dict = {}
+    for r in rows:
+        cell = "/".join("-" if not np.isfinite(r[k]) else f"{r[k]:.2f}" for k in keys)
+        out.setdefault(r["method"], {"method": r["method"]})[str(r[by])] = cell
+    return list(out.values())
+
+
+def limit_rows(table, limits: dict, tol: float, ks, key: str = "n_min") -> tuple[list[dict], list[dict]]:
+    """Recall below and above the classical detection limit.
+
+    ``limits``: ``{(gaia_id, n_obs): dict(n, n_min, ...)}`` from
+    :func:`period.reference.detection_limits`. ``key``: which limit
+    (``n_min`` or ``n_min_finite``). Returns ``(recall rows, count
+    rows)``: recall per (side, method) with the chance row of each side, and
+    per N how many (star, N) rows are below the limit, at or above it, or
+    have no limit (too few points for the fit).
+    """
+    side = []
+    for gid, label, n in zip(table["gaia_id"], table["n_obs"], table["n_points"]):
+        lim = limits.get((gid, label))
+        if lim is None or not lim[key] == lim[key]:  # no row in the points file, or NaN
+            side.append("")
+        else:
+            side.append("N < N_min" if lim["n"] < lim[key] else "N >= N_min")
+    side = np.asarray(side, dtype=object)
+    recall = []
+    for name in ("N < N_min", "N >= N_min"):
+        if (side == name).any():
+            for r in metrics.recall_table(subset(table, side == name), tol=tol, ks=ks):
+                recall.append({"rows": name, **r})
+    counts = []
+    labels = n_labels(table)
+    for label in labels + ["(every N)"]:
+        lims = [v for (gid, lab), v in limits.items() if label == "(every N)" or lab == label]
+        n_min = np.array([v[key] for v in lims], dtype=np.float64)
+        n = np.array([v["n"] for v in lims], dtype=np.float64)
+        ok = ~np.isnan(n_min)
+        counts.append({
+            "N": label, "rows": int(n.size), "below": int(np.sum(ok & (n < n_min))),
+            "at_or_above": int(np.sum(ok & (n >= n_min))), "no_limit": int(np.sum(~ok)),
+            "median_N_min": float(np.median(n_min[ok])) if ok.any() else float("nan"),
+        })
+    return recall, counts
+
+
+#: Line colours in a fixed order (blue, orange, aqua, yellow, magenta, green, violet, red).
+COLOURS = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948")
+MARKERS = ("o", "s", "^", "D", "v", "P", "X", "*")
+
+
+def draw_top1(rows: list[dict], path, tol: float) -> None:
+    """The figure: recall of the first candidate against N, one line per method.
+
+    Left: strict. Right: also right up to a small integer ratio. The grey
+    dashed line is the chance row. More than eight methods: the colours
+    start again with dashed lines.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    labels = list(dict.fromkeys(r["N"] for r in rows))
+    x = {label: i for i, label in enumerate(labels)}
+    methods = list(dict.fromkeys(r["method"] for r in rows))
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.2), sharey=True)
+    for ax, key, title in zip(axes, ("strict@1", "ratio@1"),
+                              ("the period itself", "also half, double and other small ratios")):
+        named = 0
+        for m in methods:
+            pts = [(x[r["N"]], r[key]) for r in rows if r["method"] == m and np.isfinite(r[key])]
+            if not pts:
+                continue
+            xs, ys = zip(*pts)
+            if m == metrics.RANDOM:
+                ax.plot(xs, ys, color="#8a8a86", lw=1.5, ls=(0, (4, 3)), label="chance (random periods)")
+                continue
+            style = "-" if named < len(COLOURS) else "--"
+            ax.plot(xs, ys, color=COLOURS[named % len(COLOURS)], marker=MARKERS[named % len(MARKERS)],
+                    ms=6, lw=2, ls=style, label=m)
+            named += 1
+        ax.set_title(title, fontsize=10, loc="left")
+        ax.set_xticks(range(len(labels)), labels)
+        ax.set_xlabel("observations in the window (N)")
+        ax.set_ylim(-0.02, 1.02)
+        ax.grid(axis="y", color="#dddcd6", lw=0.6)
+        ax.set_axisbelow(True)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    axes[0].set_ylabel("share of stars")
+    axes[1].legend(frameon=False, fontsize=8, loc="center left", bbox_to_anchor=(1.01, 0.5))
+    fig.suptitle(f"Share of stars whose first candidate is right (within {tol:.1%}), against the number of observations",
+                 x=0.01, ha="left", fontsize=12)
+    fig.tight_layout()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+
+
+def sparse_report(table, args, result: dict) -> None:
+    """Print the tables of the sparse test and add them to ``result``."""
+    labels = n_labels(table)
+    n_empty = sum(1 for x in table["n_obs"] if not x)
+    if n_empty:
+        print(f"NOTE: {n_empty} rows have no N (whole light curves). They are left out of the tables by N.")
+        table = subset(table, [bool(x) for x in table["n_obs"]])
+    print(f"Sparse test: the rows are grouped by N ({', '.join(labels)}). Each N has its own stars "
+          f"(a star needs N points in its window) and its own chance row.")
+    result["by_n"] = {f"{tol:g}": by_n_rows(table, tol, args.ks) for tol in args.tols}
+    tol_key = f"{args.class_tol:g}"
+    main_rows = result["by_n"].get(tol_key) or by_n_rows(table, args.class_tol, args.ks)
+    print(f"\nFirst candidate against N, tolerance {args.class_tol:.1%}: strict@1 / ratio@1")
+    print(metrics.format_table(pivot(main_rows)))
+    counts = {r["N"]: r["n"] for r in main_rows if r["method"] == metrics.RANDOM}
+    print("stars per N: " + ", ".join(f"{k}: {v}" for k, v in counts.items()))
+    keep = ["N", "method", "n", "failed"] + [f"{kind}@{k}" for kind in ("strict", "ratio") for k in args.ks]
+    for tol, rows in result["by_n"].items():
+        print(f"\nRecall at k by N, tolerance {float(tol):.1%} (share of stars)")
+        print(metrics.format_table(rows, keep))
+    lo, hi = metrics.period_range(table)
+    print("\n" + metrics.CHANCE_NOTE.format(k=max(args.ks), lo=lo, hi=hi))
+
+    if not args.no_classes:
+        rows = by_n_class_rows(table, args.class_tol, args.ks, args.class_field, args.top_classes)
+        result["by_n_per_class"] = rows
+        print(f"\nFirst candidate against N per class ({args.class_field}, the {args.top_classes} classes with "
+              f"the most stars), tolerance {args.class_tol:.1%}: strict@1 / ratio@1")
+        for c in dict.fromkeys(r["class"] for r in rows):
+            sel = [r for r in rows if r["class"] == c]
+            n_c = max(r["n"] for r in sel)
+            print(f"\n{c} (at most {n_c} stars per N)")
+            print(metrics.format_table(pivot(sel)))
+
+    if args.points:
+        from period import reference
+        from period.points import read_points
+
+        prow, _ = read_points(args.points)
+        limits = reference.detection_limits(prow, lo, hi, args.fap)
+        result["detection_limit"] = {
+            "fap": args.fap, "tol": args.class_tol,
+            "rows": [{"gaia_id": g, "n_obs": lab, **v} for (g, lab), v in limits.items()],
+        }
+        print(f"\nClassical detection limit, FAP = {args.fap:g}. A and sigma come from a sinusoid fit at the "
+              "catalogue period (or half of it) to the largest row of the star. Both forms assume a "
+              "sinusoid in white noise: a guide, not a hard bound.")
+        forms = (("n_min", "N_min = 4 ln(M / FAP) (sigma / A)^2  (many points)"),
+                 ("n_min_finite", "N_min = 3 + 2 ln(M / FAP) / ln(1 + A^2 / (2 sigma^2))  (also right for few points)"))
+        for key, text in forms:
+            recall, count = limit_rows(table, limits, args.class_tol, args.ks, key)
+            result["detection_limit"][key] = {"formula": text, "recall": recall, "counts": count}
+            print(f"\n{text}\nHow many (star, N) rows are below the limit:")
+            print(metrics.format_table(count, digits=1))
+            print(f"Recall below and above this limit, tolerance {args.class_tol:.1%}")
+            print(metrics.format_table(recall, ["rows"] + keep[1:]))
+    else:
+        print("\n(no --points file given: the detection-limit table is skipped)")
+
+    result["top1_relation"] = []
+    lab = np.asarray(table["n_obs"], dtype=object)
+    for label in labels:
+        for r in relation_rows(subset(table, lab == label), args.class_tol):
+            result["top1_relation"].append({"N": label, **r})
+    print(f"\nFirst candidate against the true period, tolerance {args.class_tol:.1%} (number of stars)")
+    print(metrics.format_table(result["top1_relation"]))
+
+    result["timing"] = timing_rows(table)
+    print("\nTiming (seconds per row; the warm-up is not in them)")
+    print(metrics.format_table(result["timing"]))
+
+    fig = args.fig or (str(Path(args.out).with_suffix(".png")) if args.out else None)
+    if fig and fig != "none":
+        draw_top1(main_rows, fig, args.class_tol)
+        result["figure"] = str(fig)
+        print(f"\nwrote {fig}")
+
+
+def _write(args, result) -> None:
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(result, indent=1))
+        print(f"\nwrote {out}")
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("files", nargs="+", help="candidates files (parquet)")
@@ -204,6 +454,14 @@ def main(argv=None) -> int:
     ap.add_argument("--split", default=None)
     ap.add_argument("--surveys", nargs="*", default=None)
     ap.add_argument("--out", default=None, help="write all tables to this JSON file")
+    g = ap.add_argument_group("the sparse test (rows with an N)")
+    g.add_argument("--points", default=None,
+                   help="the points file: adds the classical detection limit N_min")
+    g.add_argument("--fap", type=float, default=0.01, help="false-alarm probability of N_min")
+    g.add_argument("--top-classes", type=int, default=6, help="classes in the per-class tables by N")
+    g.add_argument("--fig", default=None,
+                   help="the figure (png): first candidate against N. Default with --out: the same name "
+                        "with .png. 'none' = no figure")
     args = ap.parse_args(argv)
 
     table = read_candidates(args.files)
@@ -211,6 +469,11 @@ def main(argv=None) -> int:
     print(f"{len(args.files)} file(s), {len(table['method'])} rows, {n_stars} stars, "
           f"{len(_methods(table))} methods")
     result: dict = {"files": [str(f) for f in args.files]}
+
+    if n_labels(table):
+        sparse_report(table, args, result)
+        _write(args, result)
+        return 0
 
     result["recall"] = recall_blocks(table, args.tols, args.ks)
     for tol, rows in result["recall"].items():

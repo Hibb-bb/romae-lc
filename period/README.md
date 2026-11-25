@@ -24,6 +24,10 @@ The baseline tools:
 | `score.py` | the command that prints the tables |
 | `check_gpu.py` | checks that the GPU backends run |
 | `jobs/baselines.sh` | the Slurm job |
+| `points.py` | reads the points file of the sparse test |
+| `reference.py` | the reference methods (`ls_double`, `prior`, `prior_class`) and the detection limit (numpy only) |
+| `run_points.py` | the command that runs the methods on a points file |
+| `jobs/points.sh` | the Slurm job of the sparse test |
 | `setup_env.sh`, `requirements.txt` | the Python environment |
 | `tests/` | the tests |
 
@@ -168,8 +172,13 @@ first k than a cuPeriod GLS list from the same periodogram.
 
 **GPU.** `--backend gpu` is passed to cuPeriod (cufinufft for GLS, cupy for the others).
 `--nifty-backend gpu` makes nifty-ls use cufinufft. The login node has no GPU, so this path was
-written from the source of the tools and is **not tested yet**. The job tests it first on a tiny
-example (`python -m period.check_gpu`) and falls back to the CPU, per tool, with a clear message.
+written from the source of the tools. The job tests it first on a tiny
+example (`python -m period.check_gpu`) and falls back to the CPU with a clear message. The
+fall-back is **per part**: cuPeriod, nifty-ls with one Fourier term (`nifty_ls`, `nifty_ls_mb`),
+and nifty-ls with two or three terms (`nifty_ls_n2`, `nifty_ls_n3`). On the first GPU run the
+two-term check failed (`ValueError: a must have (..., M, M) shape`) and the one-term check
+passed. So now only the two- and three-term methods go to the CPU
+(`--nifty-chi2-backend cpu`), and `nifty_ls` keeps the GPU.
 
 ## The metrics
 
@@ -236,6 +245,7 @@ one row per (star, method):
 | `backend` | string | the backend that ran |
 | `grid_capped` | bool | True when the frequency cap was hit |
 | `error` | string | the error text; empty when the method ran |
+| `n_obs` | string | the sparse test only: the N of the row (`16`, ..., `all`); empty for a whole light curve |
 
 Only the first four columns are needed for scoring. Notes about the whole file (the command, the
 settings, the warm-up seconds) are in the parquet metadata under the key `period_meta`, as JSON.
@@ -282,7 +292,7 @@ period/.venv/bin/python -m period.score period/results/try.parquet
 
 `run_baselines` flags: `--root`, `--split` (default test), `--surveys`, `--methods`, `--k`
 (default 10), `--p-min`, `--p-max`, `--oversample`, `--max-freq`, `--max-stars`, `--backend`,
-`--nifty-backend`, `--shard I/N`, `--out`, `--no-refine`, `--part-stars`, `--part-minutes`,
+`--nifty-backend`, `--nifty-chi2-backend`, `--shard I/N`, `--out`, `--no-refine`, `--part-stars`, `--part-minutes`,
 `--fresh`. The run prints the hours that are left at the current rate. The default root is the three-survey data
 `/projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2`.
 
@@ -323,3 +333,145 @@ first GPU run with `METHODS=all` use an array too, or look at the "h left" line 
 frequencies): nifty-ls 0.04 s per star, GLS 0.08 s, PDM and conditional entropy 0.15 s, BLS 0.3 s,
 string length 0.5 s, MHAOV 0.8 s, SuperSmoother 3 s. All 18 methods together take about 15 to
 20 seconds per star on ZTF bands, and about 29 seconds with every band and 16 threads.
+
+## Sparse test
+
+**The question.** Does our model still find the period when a window has few observations,
+where the classical tools fail?
+
+**The like-for-like rule.** Both sides get exactly the same points. The main environment picks
+them and writes them to a file. Our model and the classical tools read that file and nothing
+else.
+
+- One window of 250 days per star: the window of the evaluation grid with the most points (the
+  earliest on a tie). The choice does not depend on a checkpoint.
+- For each N of 16, 24, 32, 48, 64, 96, 128: N points of the window, drawn at random. The draws
+  are nested: the points of a smaller N are among the points of a larger N. `all` is the whole
+  window, at most 256 points (what the model takes).
+- A star whose window has fewer than N points has no row for that N. So each N has its own set
+  of stars, and its own chance row.
+- The same period range for all: 0.02 d to 500 d.
+
+**The points file** (`experiments/results/period_windows/points_SPLIT_SURVEYS.parquet`, written
+by `experiments.eval.period_windows`, read by `period.points.read_points`): one row per
+(star, N) with `gaia_id`, `class_str`, `superclass_str`, `period_true`, `survey`, `n_obs`,
+`n_points`, `n_window` (points in the window before the draw), `window_start` (MJD), and the
+lists `mjd`, `mag`, `mag_err`, `band` in raw units. The times are the ones the model sees
+(float32 from the first point of the star, a step of about 10 seconds at 2,600 days).
+
+**The classical side** (`python -m period.run_points --points FILE`):
+
+- The grid is the usual one, built from the baseline of the row (at most 250 days): about
+  62,000 frequencies.
+- `--bands merge` (default): each band minus its own weighted mean, all bands joined into one
+  series. So a single-band method uses all N points, as the model does. This assumes the same
+  shape and amplitude in every band. `--bands split` keeps the bands apart (then a single-band
+  method sees only its best band, about half of the points).
+- A method that needs more points than the row has fails on that row, and the row counts as a
+  miss. The column `failed` shows how many. cuPeriod's PDM needs 20 points; nifty-ls needs 10
+  here.
+- The candidates file has the column `n_obs`. The model writes the same file with the method
+  name `model:RUN`.
+
+**The references** (`period/reference.py`). They show what a score is worth.
+
+- `ls_double`: the fair classical first candidate. Lomb-Scargle puts half the period first for
+  an eclipsing binary. Astronomers fix this with a fold test, and this is that test. Take the
+  first Lomb-Scargle candidate P0. Fold the points at 2 x P0. The first half of the double
+  cycle is "odd", the second "even". Cut the phase inside P0 into bins (one per 8 points,
+  between 2 and 10). In each bin compare the weighted mean of the odd points with that of the
+  even points. If the largest difference is more than **3.5 times its error**
+  (`--double-threshold`), the first candidate becomes 2 x P0, and the others follow. The errors
+  are made larger when the points scatter more around their own cell means than the reported
+  errors say. The test is skipped when 2 x P0 is above 500 d or does not fit twice into the
+  time span of the points. On made-up data the rule doubles a sine in about 2 % of the cases.
+  It finds two dips of depths 0.5 and 0.3 mag (noise 0.03 mag) in 20 % of the cases with 32
+  points, 70 % with 64, and 99 % with 128.
+- `prior`: no light curve at all. The candidates are the k most common periods of the TRAIN
+  split of the same data root, the same list for every star. They come from a histogram of
+  log10(period) with bins of 0.02 dex: the fullest bin first, then the fullest bin that is not
+  a neighbour of one already taken; a candidate is the median period of its bin.
+- `prior_class`: the same per class (`--prior-class-field`, default `superclass_str`). It uses
+  the class label, which no other method gets. It is an upper reference for "just guessing
+  from the population".
+- `(random)`: the chance row, as in every table.
+
+Our model was trained with the catalogue period as a target, on stars of the same population.
+So part of its score at small N can be population knowledge. `prior` and `prior_class` show
+how much that can be.
+
+**The classical detection limit.** For every (star, N) row, `score --points FILE` works out
+how many points Lomb-Scargle would need:
+
+    N_min = 4 ln(M / FAP) (sigma / A)^2
+
+- `A`: the amplitude of the star's signal. A sinusoid with one offset per band is fitted at the
+  catalogue period and at half of it (an eclipsing binary has its sinusoid at P / 2). The
+  larger amplitude counts. The part that noise alone would give (4 sigma^2 / N) is taken off.
+- `sigma`: the noise: the robust scatter of the residuals of that fit.
+- A and sigma are measured once per star, on its largest row (`all`), and used for every N.
+- `M`: the number of independent frequencies, baseline x frequency range. About 12,500 for 250
+  days and periods from 0.02 d. `FAP = 0.01` (`--fap`). So `4 ln(M / FAP)` is about 56.
+
+Where it comes from: in white noise the Lomb-Scargle power, in units of the noise variance,
+follows exp(-z). The highest of M noise peaks is above `z0 = ln(M / FAP)` with probability FAP.
+A sinusoid of amplitude A seen N times gives a peak of height `N A^2 / (4 sigma^2)`. The peak
+stands out when it is above z0.
+
+This shortcut treats the noise level as known. With few points it is not known: it is measured
+from the same points, and a noise peak can then explain most of the variance by luck. The
+form without the shortcut is
+
+    N_min = 3 + 2 ln(M / FAP) / ln(1 + A^2 / (2 sigma^2))
+
+For a weak signal the two agree. For a strong one the second is larger: with A = 4 sigma the
+first says 4 points and the second says 16. `score` prints both: per N how many rows are below
+the limit, and the recall of every method on the rows with N < N_min and with N >= N_min.
+
+What both assume: a sinusoid, white noise of one size, no strong aliases. A real star breaks
+all three a little, and a sharp eclipse has less sinusoid power than its depth suggests. **It
+is a guide, not a hard bound.** A model that scores well on the rows below the limit does
+something Lomb-Scargle cannot do with those points; whether that is the light curve or the
+population, the `prior` rows help to tell.
+
+**The tables** (`python -m period.score CLASSICAL.parquet MODEL.parquet --points POINTS.parquet
+--out X.json`). When the rows carry an N, the tables are grouped by N:
+
+- first candidate against N, one row per method, each cell `strict@1 / ratio@1`;
+- recall at k = 1, 3, 5, 10, strict and with ratios, per N and method, at 10 %, 1 %, 0.1 %;
+- the first table again for the 6 classes with the most stars (`--top-classes`);
+- the detection limit (with `--points`);
+- how the first candidate relates to the true period, per N; the timing.
+
+`X.json` has every table. `X.png` is the figure: first candidate against N, one line per
+method, strict on the left and with ratios on the right, the chance row dashed (`--fig`).
+A file without N is scored as before.
+
+**How to run.** Two jobs, in this order:
+
+```bash
+# 1. main environment, one GPU: the points file, and the model's candidates for each run
+sbatch experiments/jobs/period_windows.sh enc_o3_ph enc_j1 enc_le1 enc_le2
+# 2. period environment, after job 1: the classical tools on the same points, then the tables
+mkdir -p period/logs
+sbatch period/jobs/points.sh
+```
+
+Both take `SURVEYS` (default `ZTF`), `SPLIT` (default `test`) and `MAX_STARS`; these give the
+file names, so use the same values for both. Job 2 scores every
+`experiments/results/period_windows/model_*_SPLIT_SURVEYS.parquet` that is there, and writes
+`period/results/classical_SPLIT_SURVEYS.parquet` and `period/results/sparse_SPLIT_SURVEYS.json`
+and `.png`. More settings are at the top of the two scripts.
+
+A small try on the login node (20 stars, a minute):
+
+```bash
+D=/tmp/sparse_try
+CUDA_VISIBLE_DEVICES= .venv/bin/python -m experiments.eval.period_windows \
+    --ckpts experiments/runs/enc_o3_ph/mae.pt --max-stars 20 --ns 16 32 64 all --out-dir $D
+export OPENBLAS_NUM_THREADS=8 OMP_NUM_THREADS=8 NUMBA_NUM_THREADS=8
+period/.venv/bin/python -m period.run_points --points $D/points_test_all.parquet \
+    --methods nifty_ls,pdm,ls_double,prior --out $D/classical.parquet
+period/.venv/bin/python -m period.score $D/classical.parquet $D/model_enc_o3_ph_test_all.parquet \
+    --points $D/points_test_all.parquet --out $D/sparse.json
+```

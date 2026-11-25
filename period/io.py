@@ -20,6 +20,8 @@ Columns (the first four are needed for scoring; the rest may be missing):
     backend         string         the backend that ran
     grid_capped     bool           True when the frequency cap was hit
     error           string         the error text; empty when the method ran
+    n_obs           string         the sparse test only: the N of the row ("16", ...,
+                                   "all"); empty for a whole light curve
 
 Notes about the file (not per row) are kept in the parquet metadata under
 the key ``period_meta`` as JSON (the command line, warm-up seconds, ...).
@@ -67,6 +69,7 @@ def schema():
             ("backend", pa.string()),
             ("grid_capped", pa.bool_()),
             ("error", pa.string()),
+            ("n_obs", pa.string()),
         ]
     )
 
@@ -74,6 +77,7 @@ def schema():
 _DEFAULTS = {
     "scores": None, "class_str": "", "superclass_str": "", "seconds": float("nan"),
     "n_points": 0, "n_freq": 0, "band": "", "backend": "", "grid_capped": False, "error": "",
+    "n_obs": "",
 }
 
 
@@ -227,12 +231,25 @@ class PartWriter:
         import pyarrow.parquet as pq
 
         self.checkpoint()
-        tables = [pq.read_table(str(p), schema=schema()) for p in self.parts]
+        tables = [_read_part(p) for p in self.parts]
         table = pa.concat_tables(tables) if tables else schema().empty_table()
         total = {"n_stars": self.done["n_stars"], "n_capped": self.done["n_capped"],
                  "total_seconds": self.done["seconds"], "n_parts": len(self.parts)}
         _write_file(self.path, table, {**self.meta, **total, **(meta or {})})
         shutil.rmtree(self.dir)
+
+
+def _read_part(path):
+    """One piece with the columns of today's schema. A piece written before a
+    column was added gets the empty value of that column."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(str(path))
+    for f in schema():
+        if f.name not in table.column_names:
+            table = table.append_column(f, pa.array([_DEFAULTS[f.name]] * table.num_rows, f.type))
+    return table.select(schema().names).cast(schema())
 
 
 def parts_dir(path: str | Path) -> Path:
@@ -302,7 +319,7 @@ def read_candidates(paths) -> dict:
         metas.append(read_meta(path))
     for name in ("periods", "scores"):
         out[name] = [[] if x is None else x for x in out[name]]
-    for name in ("class_str", "superclass_str", "band", "backend", "error"):
+    for name in ("class_str", "superclass_str", "band", "backend", "error", "n_obs"):
         out[name] = ["" if x is None else x for x in out[name]]
     out["period_true"] = np.array(
         [np.nan if x is None else x for x in out["period_true"]], dtype=np.float64

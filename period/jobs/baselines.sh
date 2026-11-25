@@ -34,6 +34,9 @@
 #   METHODS    comma list, or "fast", or "all" (default fast; "all" adds the slow methods)
 #   MAX_STARS  use only the first stars (default: all stars)
 #   BACKEND    gpu or cpu (default gpu; falls back to cpu when the GPU check fails)
+#   NIFTY_BACKEND, NIFTY_CHI2_BACKEND
+#              gpu or cpu for nifty-ls with one term, and with two or three terms (default: BACKEND).
+#              To go on with pieces of an older run that had nifty-ls on the CPU, set NIFTY_BACKEND=cpu.
 #   SHARD      I/N: take the stars whose index is I modulo N (default: the array task, else all)
 #   SPLIT      train, validation or test (default test)
 #   ROOT       the dataset folder (default: the min2 data, see period/run_baselines.py)
@@ -47,19 +50,25 @@ export OMP_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N NUMBA_NUM_THREADS=$N PYTHONUNB
 source period/.venv/bin/activate
 
 BACKEND=${BACKEND:-gpu}
-NIFTY_BACKEND=$BACKEND
+NIFTY_BACKEND=${NIFTY_BACKEND:-$BACKEND}
+NIFTY_CHI2_BACKEND=${NIFTY_CHI2_BACKEND:-$NIFTY_BACKEND}
 if [ "$BACKEND" = gpu ]; then
-    # First: does the GPU work for both tools, on a tiny example?
+    # First: does the GPU work, on a tiny example? Three answers, one per part:
+    # cuPeriod, nifty-ls with one term, nifty-ls with two or three terms. Each part falls back alone.
     check=$(python -m period.check_gpu --shell)
     echo "$check"
-    eval "$(echo "$check" | tail -n 1 | grep -E '^CUPERIOD_GPU=[01] NIFTY_GPU=[01]$')"
+    eval "$(echo "$check" | tail -n 1 | grep -E '^CUPERIOD_GPU=[01] NIFTY_GPU=[01] NIFTY_CHI2_GPU=[01]$')"
     if [ "${CUPERIOD_GPU:-0}" != 1 ]; then
         echo "FALL BACK: the GPU backend of cuPeriod does not run here. cuPeriod methods use the CPU."
         BACKEND=cpu
     fi
     if [ "${NIFTY_GPU:-0}" != 1 ]; then
-        echo "FALL BACK: the cufinufft backend of nifty-ls does not run here. nifty-ls methods use the CPU."
+        echo "FALL BACK: the cufinufft backend of nifty-ls does not run here. nifty_ls and nifty_ls_mb use the CPU."
         NIFTY_BACKEND=cpu
+    fi
+    if [ "${NIFTY_CHI2_GPU:-0}" != 1 ]; then
+        echo "FALL BACK: the cufinufft_chi2 backend of nifty-ls does not run here. Only nifty_ls_n2 and nifty_ls_n3 use the CPU."
+        NIFTY_CHI2_BACKEND=cpu
     fi
 fi
 
@@ -90,6 +99,7 @@ fi
 
 args=(--split "$SPLIT" --methods "$METHODS" --k "${K:-10}"
       --backend "$BACKEND" --nifty-backend "$NIFTY_BACKEND" --out "$OUT")
+[ "$NIFTY_CHI2_BACKEND" != "$NIFTY_BACKEND" ] && args+=(--nifty-chi2-backend "$NIFTY_CHI2_BACKEND")
 [ -n "${ROOT:-}" ] && args+=(--root "$ROOT")
 [ -n "${SURVEYS:-}" ] && args+=(--surveys $SURVEYS)
 [ -n "${MAX_STARS:-}" ] && args+=(--max-stars "$MAX_STARS")

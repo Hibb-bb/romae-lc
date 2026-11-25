@@ -136,6 +136,7 @@ The order follows the data: records, windows, masks, model, training, checkpoint
 | evaluation | `experiments/eval/summary.py` | one table over the JSON files of many runs |
 | evaluation | `experiments/eval/classify_rf.py` | the random-forest reference for the class task |
 | evaluation | `experiments/eval/card_xsurvey.py` | the cross-survey card: fit a probe on one survey, score it on another; retrieval and the survey probe |
+| evaluation | `experiments/eval/period_windows.py` | the sparse period test: the same few points of one window for the model and for the classical tools; writes the points file and the model's candidate periods. See [Sparse test](#sparse-test) |
 | evaluation | `experiments/eval/rf_xsurvey.py` | cross-survey baseline 0: hand-made features and a random forest, no encoder |
 | evaluation | `experiments/eval/card_demo.py` | forecast example plots (figures only, no score) |
 | evaluation | `experiments/eval/common_eval.py` | helpers the cards share (no command line) |
@@ -151,6 +152,7 @@ The order follows the data: records, windows, masks, model, training, checkpoint
 | `experiments/jobs/train.sh` | Slurm job: trains one recipe, in several linked jobs if needed, then runs the test card |
 | `experiments/jobs/test_card.sh` | Slurm job: the test card of one or more runs |
 | `experiments/jobs/xsurvey.sh` | Slurm job: the cross-survey evaluation of one or more runs. See [Cross-survey evaluation](#cross-survey-evaluation) |
+| `experiments/jobs/period_windows.sh` | Slurm job: the sparse period test, model side. Then `period/jobs/points.sh`. See [Sparse test](#sparse-test) |
 | `experiments/jobs/demo.sh` | Slurm job: the forecast example plots |
 | `experiments/jobs/after_done.sh` | waits for a file, then submits a job |
 | `experiments/jobs/in_session.sh` | runs a command inside a running Slurm session named `debug` |
@@ -574,6 +576,39 @@ These known problems are still there.
 The folder `period/` holds the classical period-finding baselines (cuPeriod, nifty-ls) and the
 shared scoring of candidate periods. It has its own Python environment (`period/.venv`) and does
 not import `src/` or `experiments/`. See [`period/README.md`](period/README.md).
+
+### Sparse test
+
+Does the spectral layer still find the period when a window has few observations, where the
+classical tools fail?
+
+- **What is compared.** Our model (`model:RUN`: the top 10 peaks of the spectral layer's logits)
+  and the classical tools (Lomb-Scargle, PDM and others), on one 250-day window per star, cut
+  down to N = 16, 24, 32, 48, 64, 96, 128 points and `all` (the window, at most 256 points).
+- **Like for like.** Both sides get exactly the same points. `experiments.eval.period_windows`
+  picks them (no checkpoint is needed for that), writes them to a points file in raw units, and
+  runs each encoder on the points of that file. The classical tools read the same file.
+  The model may only use these points, so they are standardised with their own median and
+  scatter per band (`--norm points`), not with those of the whole light curve as in training.
+  `--norm pooled` uses one scale for all bands; it is steadier with few points per band.
+- **The references.** `ls_double` (Lomb-Scargle plus the usual fold test for twice the period:
+  the fair classical first candidate), `prior` and `prior_class` (the most common periods of
+  the train split, no light curve: what population knowledge alone gives), and the chance row.
+- **The detection limit.** For each row, the number of points Lomb-Scargle needs to see a
+  sinusoid of the star's amplitude above the noise: `N_min = 4 ln(M / FAP) (sigma / A)^2`. The
+  tables give the recall of every method below and above it. It is a guide, not a hard bound.
+- **How to run.** Two jobs, in this order (the second needs the files of the first):
+
+```bash
+sbatch experiments/jobs/period_windows.sh enc_o3_ph enc_j1 enc_le1 enc_le2   # main environment
+sbatch period/jobs/points.sh                                                  # period environment
+```
+
+The first writes `experiments/results/period_windows/points_test_ZTF.parquet` and one
+`model_RUN_test_ZTF.parquet` per run. The second writes `period/results/classical_test_ZTF.parquet`
+and the tables and the figure `period/results/sparse_test_ZTF.json` and `.png`. For another
+survey set `SURVEYS` (and `DATA`) for both jobs. The details, the formulas and a small try on
+the login node are in [`period/README.md`](period/README.md), section "Sparse test".
 
 ## Credits
 

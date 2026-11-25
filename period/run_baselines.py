@@ -106,6 +106,9 @@ def main(argv=None) -> int:
                     help="backend of the cuPeriod methods")
     ap.add_argument("--nifty-backend", default=None, choices=("cpu", "gpu"),
                     help="backend of the nifty-ls methods (default: the same as --backend)")
+    ap.add_argument("--nifty-chi2-backend", default=None, choices=("cpu", "gpu"),
+                    help="backend of the nifty-ls methods with 2 or 3 Fourier terms (nifty_ls_n2, "
+                         "nifty_ls_n3; default: the same as --nifty-backend)")
     ap.add_argument("--shard", default=None,
                     help="I/N: take the stars whose index is I modulo N (after --max-stars)")
     ap.add_argument("--out", default=None, help="the parquet file to write")
@@ -126,12 +129,17 @@ def main(argv=None) -> int:
     out = Path(args.out) if args.out else default_out(args.split, surveys, shard)
     nifty_backend = args.nifty_backend or args.backend
 
+    chi2_backend = args.nifty_chi2_backend or nifty_backend
+
     def backend_of(m: str) -> str:
+        if m in ("nifty_ls_n2", "nifty_ls_n3"):
+            return chi2_backend
         return nifty_backend if m.startswith("nifty") else args.backend
 
     print(f"data     {args.root} [{args.split}], surveys {surveys or 'all'}")
     print(f"methods  {', '.join(methods)}")
-    print(f"backend  cuPeriod {args.backend}, nifty-ls {nifty_backend}")
+    print(f"backend  cuPeriod {args.backend}, nifty-ls {nifty_backend}"
+          + (f" (2 and 3 terms: {chi2_backend})" if chi2_backend != nifty_backend else ""))
     print(f"grid     periods {args.p_min:g} to {args.p_max:g} d, {args.oversample:g} points per peak, "
           f"at most {args.max_freq:,} frequencies")
     print(f"shard    {shard[0]}/{shard[1]}    out {out}", flush=True)
@@ -143,6 +151,8 @@ def main(argv=None) -> int:
         "nifty_backend": nifty_backend, "shard": f"{shard[0]}/{shard[1]}",
         "refine": not args.no_refine, "command": " ".join(sys.argv),
     }
+    if chi2_backend != nifty_backend:  # only then: the notes of older runs stay the same
+        meta["nifty_chi2_backend"] = chi2_backend
     # Open the pieces first: wrong settings must stop the run before the warm-up.
     try:
         writer = PartWriter(out, meta, args.part_stars, 60.0 * args.part_minutes,
