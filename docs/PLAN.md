@@ -538,3 +538,19 @@ frequency error, which is a full cycle over 300 days for a 0.3-day star at 0.1 %
 windows (`--advance 0.5 1.0`) make such pairs common, and an observation that sits in two
 windows gives a dt = 0 pair whose two states must agree. Check on hand-made states: true phase
 states hit the target 97 % of the time, a window clock 0 %.
+
+## Tied-target runs: the shortcut moved (11-27)
+
+enc_lt1, enc_lts1, enc_lt2 finished. Class F1 (mean) 0.534 / 0.538 / 0.539; peak within 10 % 0.829 / 0.830 /
+0.845; forecast (tail, within 2) 0.16 / 0.23 / 0.14 against 0.21 for the window mean. The forecast did not
+come back.
+
+Token spread (job 3687705, `experiments/results/token_spread_lt.json`): the target `t = tied(values)` has a
+within-window share of variance of 0.12 and a brightness R2 of 0.00 in all three runs (std 0.74). The value
+row of a point is its brightness plus the band features, which are the same for every point of a band of a
+star. The target network encodes those and ignores the brightness. So the target is again almost one code
+per star, the predictor reaches R2 0.97 for free, and SIGReg is satisfied across stars. The target is also
+only 2 wide (`jepa_proj = 2`).
+
+Next (not built, not approved): give the target network only the brightness channel (no band features), so
+its only source of spread is the brightness; consider a wider target.

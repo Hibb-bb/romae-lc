@@ -78,6 +78,29 @@ Lomb-Scargle puts half the period first for 3,424 of the 5,058 stars (eclipsing 
 - A hint for the sparse case: in `enc_le1` training the views had about 16 points in 250 days and the
   peak was still within 10 % for 0.43 of them. No classical number for so few points yet.
 
+**The sparse test, like for like (11-25, jobs 3675189 and 3676421).** 5,430 ZTF test stars, one 250-day
+window each, thinned to N points; the model and the classical tools get the same points. 1 % tolerance,
+first candidate, strict / with half or double allowed. Files: `period/results/sparse_test_ZTF.*`.
+
+| N | enc_o3_ph | Lomb-Scargle | LS with offsets + doubling rule | multi-harmonic AOV |
+|---|---|---|---|---|
+| 16 | 0.18 / 0.22 | 0.06 / 0.29 | 0.09 / 0.37 | fails (needs 20 points) |
+| 32 | 0.51 / 0.57 | 0.14 / 0.64 | 0.19 / 0.67 | 0.24 / 0.66 |
+| 64 | 0.71 / 0.75 | 0.17 / 0.78 | 0.33 / 0.80 | 0.31 / 0.83 |
+| all (227) | 0.77 / 0.82 | 0.18 / 0.81 | 0.50 / 0.82 | 0.34 / 0.84 |
+
+- Strict: the model is far ahead at every N. With half or double allowed the classical tools are AHEAD at
+  few points and level with all points. Claim 2 (few observations) is not supported today.
+- Top 10 at N = 16: strict 0.61 against 0.18; with ratios 0.73 against 0.72.
+- Per class the strict lead is the eclipsing binaries. On RR Lyrae, rotators, delta Scuti and Cepheids the
+  classical tools tie or win, most at few points. LPVs: nobody above 0.11.
+- The population guess scores 0.03, so the model does not guess from the population.
+- enc_j1, enc_le2 and enc_o3_ph agree within 0.02; enc_le1 is up to 0.05 lower.
+- The detection-limit formula with reported errors gives N_min of 1 to 2, so it splits nothing. Use the
+  curve against N.
+- What the model has: it picks the right one of P, P/2, 2P. It does not yet find the signal in sparse data
+  better than Lomb-Scargle. It never trained on thinned windows; that is the first thing to try.
+
 ## Baselines and tools
 
 Code in `period/` (own environment `period/.venv`; it must not import `src/` or `experiments/`; both
@@ -111,7 +134,7 @@ sides exchange candidate files, format in `period/README.md`).
 1. **Baselines installed and run on ZTF** — done (commits b0e380e, d6957a2, 82eb5e7; job 3672855).
    Left: ATLAS and ASAS-SN; the nifty-ls GPU check (it fell back to the CPU for the whole job because
    only the two-term self-test failed).
-2. **The sparse test, like for like** — running (workflow `sparse-period-test`). One 250-day window per
+2. **The sparse test, like for like** — done (results above). One 250-day window per
    test star, thinned to 16, 24, 32, 48, 64, 96, 128 points and unthinned. Our model and the classical
    tools get exactly the same points and are scored by the same code. References: the doubling rule and
    the population guess. Per star the classical detection limit,
