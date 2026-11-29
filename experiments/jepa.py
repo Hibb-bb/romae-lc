@@ -30,6 +30,9 @@ Tied target (``target_tied``, off by default; the ``enc_lt1`` recipe): the targe
 network ``tied`` on the point's own value row (magnitude, error) and on nothing else. No encoder output is
 in the target, so "one code per star" cannot make the prediction loss small. SIGReg is on these targets.
 The prediction loss counts only the points that the predicting view did not keep.
+``target_input`` says what the target network reads: ``"values"`` (the default) is the whole value row,
+``"mag"`` is only channel 0, the magnitude. The error of a star's points is almost one number per star.
+A target that reads it can be one code per star again. With ``"mag"`` it cannot read it.
 
 The checkpoint has ``kind == "jepa"``; :func:`experiments.checkpoint.load_mae`
 rebuilds it and every loader and probe treats it like ``mae.pt``. By default
@@ -70,6 +73,23 @@ def sigreg(z: torch.Tensor, num_slices: int = 64, t_max: float = 3.0, n_t: int =
     return torch.trapezoid(err * w, tt, dim=-1).mean() * 10
 
 
+def within_share(x: torch.Tensor, pad: torch.Tensor) -> float:
+    """Share of the variance of ``x [b, n, d]`` that is inside a window, over the real points (``pad [b, n]``
+    is True at padding). It is 1 - variance of the per-window means / total variance, summed over the
+    dimensions, each window weighted by its number of points. 0: one code per window. 1: every window has
+    the same mean. 0 when there is no variance at all."""
+    x = x.detach().double()
+    real = (~pad).double()[..., None]
+    n = real.sum()
+    if n < 1:
+        return 0.0
+    mean = (x * real).sum((0, 1)) / n
+    total = (((x - mean) ** 2) * real).sum()
+    win = (x * real).sum(1, keepdim=True) / real.sum(1, keepdim=True).clamp(min=1)
+    inside = (((x - win) ** 2) * real).sum()
+    return float(inside / total) if float(total) > 0 else 0.0
+
+
 class TokenJEPA(nn.Module):
     def __init__(
         self,
@@ -100,6 +120,7 @@ class TokenJEPA(nn.Module):
         star_slices: int = 1024,
         star_pool: str = "mean",
         target_tied: bool = False,
+        target_input: str = "values",
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -154,7 +175,15 @@ class TokenJEPA(nn.Module):
         self.target_tied = bool(target_tied)
         if self.target_tied and not (self.no_ema and self.proj_dim > 0):
             raise ValueError("target_tied needs the no-EMA form (no_ema=True) and a projection (proj_dim > 0)")
-        self.tied = nn.Sequential(nn.Linear(int(n_channels), proj_hidden), nn.GELU(), nn.Linear(proj_hidden, proj_hidden), nn.GELU(),
+        # target_input: what ``tied`` reads. "values": the whole value row. "mag": only channel 0, the magnitude,
+        # so the error channel (almost constant inside a star) cannot be in the target.
+        self.target_input = str(target_input)
+        if self.target_input not in ("values", "mag"):
+            raise ValueError(f"target_input must be 'values' or 'mag', got {target_input!r}")
+        if self.target_input != "values" and not self.target_tied:
+            raise ValueError("target_input='mag' needs the tied target (target_tied=True)")
+        tied_in = 1 if self.target_input == "mag" else int(n_channels)
+        self.tied = nn.Sequential(nn.Linear(tied_in, proj_hidden), nn.GELU(), nn.Linear(proj_hidden, proj_hidden), nn.GELU(),
                                   nn.Linear(proj_hidden, self.proj_dim)) if self.target_tied else None  # fmt: skip
 
     # ---- what the loaders, probes and the pretraining script read
@@ -167,7 +196,8 @@ class TokenJEPA(nn.Module):
                     **({"star_proj": list(self.star_dims), "star_slices": self.star_slices} if self.star_dims else {}),
                     # only when it is not the default, so older code still loads the checkpoints of older recipes
                     **({"star_pool": self.star_pool} if self.star_pool != "mean" else {}),
-                    **({"target_tied": True} if self.target_tied else {}))
+                    **({"target_tied": True} if self.target_tied else {}),
+                    **({"target_input": self.target_input} if self.target_input != "values" else {}))
 
     @property
     def hparams(self) -> dict:
@@ -266,7 +296,10 @@ class TokenJEPA(nn.Module):
 
     def tied_target(self, values: torch.Tensor) -> torch.Tensor:
         """The tied target of every point: ``tied`` of its own value row. ``values [..., n_channels]`` gives
-        ``[..., proj_dim]``. Float32, also under bf16 autocast."""
+        ``[..., proj_dim]``. Float32, also under bf16 autocast. Always pass the whole value row: with
+        ``target_input == "mag"`` the cut to channel 0 (the magnitude) is made here."""
+        if self.target_input == "mag":
+            values = values[..., :1]
         with torch.autocast(values.device.type, enabled=False):
             return self.tied(values.float()).float()
 
@@ -402,8 +435,10 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
       view did NOT keep the point. A kept point's value is in the view's input, so predicting it is a copy.
       Zero when there is no such pair.
     - SIGReg is on the tied targets of the real points of the window. Not on encoder tokens or predictions.
-    - ``stats`` has ``tied_std``, ``pred_std``, ``hidden_share`` (share of the pairs that count) and
-      ``pred_r2`` (1 - prediction error / target variance on the counted pairs; 0 = predicts the mean)."""
+    - ``stats`` has ``tied_std``, ``pred_std``, ``hidden_share`` (share of the pairs that count),
+      ``pred_r2`` (1 - prediction error / target variance on the counted pairs; 0 = predicts the mean) and
+      ``tied_within`` (:func:`within_share` of the targets: 0 = one code per window, the shortcut).
+    - ``model.target_input == "mag"``: the target network reads only the magnitude (:meth:`TokenJEPA.tied_target`)."""
     enc = model.context
     b, n = pad.shape
     if predict not in ("all", "local"):
@@ -498,7 +533,7 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
             t_cnt = Tq[None].expand(n_pred, -1, -1, -1)[count > 0]  # the targets of the counted pairs
             var = float(t_cnt.var(0).mean()) if t_cnt.shape[0] > 1 else 0.0
             stats.update(tied_std=float(z_all.std(0).mean()), hidden_share=float(count.sum() / (w.sum() * n_pred).clamp(min=1)),
-                         pred_r2=1.0 - float(l_pred) / var if var > 0 else 0.0)
+                         pred_r2=1.0 - float(l_pred) / var if var > 0 else 0.0, tied_within=within_share(T, pad))
         stats.update({f"period_{k}_global": v for k, v in hits(f_g).items()})
         stats.update({f"period_{k}_local": v for k, v in hits(f_l).items()})
     star = None

@@ -1,0 +1,15 @@
+# enc_lm2: enc_lt2 with a target that reads only the brightness. It is to enc_lt2 what enc_lm1 is to enc_lt1.
+# What was measured on the lt runs (enc_lt1, enc_lts1, enc_lt2): 99.8 % of the target's variance followed the
+# ERROR channel and 0.2 % the magnitude. The error is almost the same for every point of a star, so the
+# target was one code per star (share of variance inside a window 0.12, brightness R2 0.00).
+# How it differs from enc_lt2:
+# - target_input = "mag": the target network reads only the magnitude, so the error cannot be in the target.
+# - jepa_proj = 1: a function of one number can match a 1-number Gaussian exactly, and not a 2-number one.
+# The views (dense global, 2 local that predict), the batch and the steps are those of enc_lt2.
+# Watch lejepa_tied_within in the log: 0 = one code per window.
+extends = "enc_lt2.toml"
+wandb_group = "lejepa"
+
+[jepa]
+target_input = "mag"    # the target network reads only the magnitude, not the error
+jepa_proj = 1           # width of the target and of the prediction

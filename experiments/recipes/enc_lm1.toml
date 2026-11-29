@@ -1,0 +1,20 @@
+# enc_lm1: enc_lt1 with a target that reads only the brightness.
+# What was measured on enc_lt1, enc_lts1 and enc_lt2 (a probe of the saved target networks, and
+# experiments/eval/token_spread.py): 99.8 % of the target's variance follows the ERROR channel of the value
+# row and 0.2 % the magnitude. The error is almost the same for every point of a star. So the target was
+# one code per star again: share of its variance inside a window 0.12, brightness R2 0.00. The predictor
+# reached R2 0.97 for free, and SIGReg was satisfied across stars.
+# How it differs from enc_lt1:
+# - target_input = "mag": the target network reads only the magnitude of the point. The error is not in
+#   its input, so the only thing that can spread the targets is the brightness.
+# - jepa_proj = 1: the target is now a function of ONE number. A 1-number Gaussian target can be reached
+#   exactly. A 2-number one cannot: the targets would lie on a curve.
+# Everything else is enc_lt1.
+# The numbers to watch in the log: lejepa_tied_within (0 = one code per window; it should be near 1 from
+# the first lines) and lejepa_pred_r2 (0 = the predictor gives the mean target).
+extends = "enc_lt1.toml"
+wandb_group = "lejepa"
+
+[jepa]
+target_input = "mag"    # the target network reads only the magnitude, not the error
+jepa_proj = 1           # width of the target and of the prediction

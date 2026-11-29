@@ -547,10 +547,13 @@ come back.
 
 Token spread (job 3687705, `experiments/results/token_spread_lt.json`): the target `t = tied(values)` has a
 within-window share of variance of 0.12 and a brightness R2 of 0.00 in all three runs (std 0.74). The value
-row of a point is its brightness plus the band features, which are the same for every point of a band of a
-star. The target network encodes those and ignores the brightness. So the target is again almost one code
-per star, the predictor reaches R2 0.97 for free, and SIGReg is satisfied across stars. The target is also
-only 2 wide (`jepa_proj = 2`).
+row of a point is (magnitude, error). A probe of the three saved target networks: 99.8 % of the target's
+variance follows the error and 0.2 % the magnitude. The error is almost the same for every point of a star.
+So the target is again one code per star, the predictor reaches R2 0.97 for free, and SIGReg is satisfied
+across stars. (An earlier version of this note blamed band features. That was wrong.)
 
-Next (not built, not approved): give the target network only the brightness channel (no band features), so
-its only source of spread is the brightness; consider a wider target.
+Fix (11-28): `--target-input mag`. The target network reads only the magnitude, and the target is 1 wide
+(a function of one number can match a 1-number Gaussian exactly). New log number `lejepa_tied_within`: the
+share of the target's variance inside a window (0 = one code per window). Recipes `enc_lm1`, `enc_lms1`,
+`enc_lm2` = the lt recipes with these two settings. Note: the loss is now close to "predict the Gaussianised
+brightness at a hidden time", in latent space and with no reconstruction head.

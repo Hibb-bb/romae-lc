@@ -426,7 +426,7 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False)
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values")
 
 
 def test_target_tied_needs_no_ema(capsys):
@@ -512,3 +512,72 @@ def test_token_spread_reports_the_target_network(lt1_run):
     plain = TokenJEPA(**enc.model.hparams, decoder=enc.model.dec_cfg, mask_ratio=enc.model.mask_ratio,
                       **{k: v for k, v in enc.model.jepa_hparams.items() if k != "target_tied"})  # fmt: skip
     assert token_spread.embed(plain.eval(), ds, meta.spec, meta.cfg.min_tokens, len(recs), 2, 1.0, 0, "cpu")[2] is None
+
+
+# ------------------------------------------------------------------------ the target reads only the magnitude
+
+
+@pytest.fixture(scope="module")
+def lm1_run(tmp_path_factory):
+    """A toy training run of the enc_lm1 recipe (``target_input = "mag"``, 1-wide target)."""
+    out = tmp_path_factory.mktemp("lm1") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_lm1.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_mag_recipes_differ_from_their_parents_in_two_settings():
+    load = lambda n: vars(apply_recipe(train.build_parser(), ["--recipe", str(RECIPES / f"{n}.toml")]))
+    for child, parent in (("enc_lm1", "enc_lt1"), ("enc_lms1", "enc_lts1"), ("enc_lm2", "enc_lt2")):
+        c, p = load(child), load(parent)
+        assert {k for k in c if c[k] != p[k]} == {"recipe", "target_input", "jepa_proj"}
+        assert (c["target_input"], c["jepa_proj"], p["target_input"], p["jepa_proj"]) == ("mag", 1, "values", 2)
+
+
+def test_mag_target_ignores_the_error_channel(lm1_run, toy):
+    enc, meta = load_encoder(str(lm1_run / "mae.pt"), "cpu")
+    model = enc.model
+    assert model.target_input == "mag" and model.proj_dim == 1 and model.tied[0].in_features == 1
+    values, positions, pad, periods = token_batch(meta.spec.n_channels)
+    assert values.shape[-1] >= 2
+    t = model.tied_target(values)
+    other_err = values.clone()
+    other_err[..., 1:] = torch.randn_like(other_err[..., 1:])
+    other_mag = values.clone()
+    other_mag[..., 0] += 1.0
+    assert t.shape == (4, 40, 1) and torch.equal(t, model.tied_target(other_err))
+    assert not torch.allclose(t, model.tied_target(other_mag))
+    # the old kind of model (the whole value row) does follow the error
+    old = toy[0]
+    assert old.target_input == "values" and not torch.allclose(old.tied_target(values), old.tied_target(other_err))
+    # the views loss runs with a 1-wide target and reports the new number
+    out = run_views(model, (values, positions, pad, periods))
+    stats = out[3]
+    assert all(torch.isfinite(torch.as_tensor(float(x))) for x in out[:2]) and 0.0 <= stats["tied_within"] <= 1.0 + 1e-9
+
+
+def test_mag_run_logs_and_saves(lm1_run):
+    tr = rows(lm1_run, "train")
+    assert tr and all("lejepa_tied_within" in r and 0.0 <= r["lejepa_tied_within"] <= 1.0 + 1e-9 for r in tr)
+    assert all(torch.isfinite(torch.tensor([r["loss"], r["lejepa_pred_r2"], r["lejepa_tied_std"]])).all() for r in tr)
+    ckpt = torch.load(lm1_run / "mae.pt", map_location="cpu", weights_only=False)
+    assert ckpt["jepa"]["target_input"] == "mag" and ckpt["jepa"]["proj_dim"] == 1 and ckpt["args"]["target_input"] == "mag"
+    assert ckpt["state_dict"]["tied.0.weight"].shape[1] == 1
+
+
+def test_old_checkpoints_have_no_target_input_key(lt1_run):
+    ckpt = torch.load(lt1_run / "mae.pt", map_location="cpu", weights_only=False)
+    assert "target_input" not in ckpt["jepa"]  # so older code still loads them
+
+
+def test_within_share():
+    from experiments.jepa import within_share
+    g = torch.Generator().manual_seed(0)
+    pad = torch.zeros(6, 30, dtype=torch.bool)
+    pad[2, 20:] = True
+    per_window = torch.randn(6, 1, 3, generator=g).expand(6, 30, 3).clone()
+    per_window[pad] = 99.0  # padding must not count
+    assert within_share(per_window, pad) < 1e-9
+    inside = torch.randn(1, 30, 3, generator=g).expand(6, 30, 3).clone()
+    pad0 = torch.zeros(6, 30, dtype=torch.bool)
+    assert within_share(inside, pad0) > 1 - 1e-9
+    assert within_share(torch.zeros(6, 30, 3), pad0) == 0.0

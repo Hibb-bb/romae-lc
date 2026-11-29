@@ -120,7 +120,8 @@ REMOVED_OPTIONS = dict(
 #: them resumes with these values, whatever the command line or the recipe says now.
 VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_thin=0, view_keep_thin=0.12, star_pool="mean")
 #: The same for the tied target (``--target-tied``): a checkpoint without the flag resumes with it off.
-TARGET_OPTION_DEFAULTS = dict(target_tied=False)
+#: ``--target-input``: a checkpoint from before the flag resumes with "values" (the whole value row).
+TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values")
 
 
 def check_resumable(ckpt: dict) -> None:
@@ -225,6 +226,9 @@ def add_train_args(parser) -> None:
     g.add_argument("--target-tied", action="store_true",
                    help="--jepa-no-ema: the target of a point is a small network on the point's own values (magnitude, error), not an encoder output. "
                         "SIGReg is on these targets, and the prediction loss counts only the points the predicting view did not keep")
+    g.add_argument("--target-input", choices=["values", "mag"], default="values",
+                   help="--target-tied: what the target network reads. values: the whole value row (magnitude, error). "
+                        "mag: only the magnitude, so the error (almost the same for every point of a star) cannot be in the target")
     g.add_argument("--jepa-init", default=None, help="warm start the JEPA encoder (and the target copy) from this masked-autoencoder mae.pt")
     g.add_argument("--eval-every", type=int, default=2500)
     g.add_argument("--ckpt-every", type=int, default=1000)
@@ -278,6 +282,8 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
         parser.error("--star-pool cls needs --star-weight > 0")
     if args.target_tied and not (args.jepa and args.jepa_no_ema):
         parser.error("--target-tied needs --jepa --jepa-no-ema")
+    if args.target_input != "values" and not args.target_tied:
+        parser.error("--target-input mag needs --target-tied")
     if args.views_predict == "local" and args.views[1] < 1:
         parser.error("--views-predict local needs at least one local view (--views)")
     resolve_model_args(args)
@@ -380,6 +386,7 @@ def build_model(args, ckpt, spec: TokenSpec, ladder: Ladder, fail: Callable) -> 
             phase_rope=args.phase_rope, phase_freq=args.phase_freq, no_ema=args.jepa_no_ema, sig_slices=args.sig_slices,
             **(dict(star_proj=args.star_proj, star_slices=args.star_slices, star_pool=args.star_pool) if args.star_weight > 0 else {}),
             **(dict(target_tied=True) if args.target_tied else {}),
+            **(dict(target_input=args.target_input) if args.target_input != "values" else {}),
         )  # fmt: skip
         if args.jepa_no_ema and (args.jepa_proj <= 0 or args.jepa_recon_weight > 0 or args.forecast_tail is not None):
             fail("--jepa-no-ema needs --jepa-proj > 0 and no reconstruction or forecast tail")
@@ -488,7 +495,8 @@ def views_loss(run: Run, frames, periods_rows=None) -> torch.Tensor:
     """The loss of the no-EMA recipe (``--jepa-no-ema``): prediction between views plus SIGReg (plus spectral aux),
     plus the star-level term when ``--star-weight`` is on. ``--view-keep-global``, ``--views-predict``,
     ``--views-thin`` and ``--star-pool`` change the views and the star vector (:func:`experiments.jepa.forward_views`).
-    With ``--target-tied`` the model has the tied target network, and ``forward_views`` uses it."""
+    With ``--target-tied`` the model has the tied target network, and ``forward_views`` uses it
+    (``--target-input mag``: that network reads only the magnitude). The log then has ``lejepa_tied_within``."""
     args, aux_stats = run.args, run.aux_stats
     values_, positions_, pad_ = fuse_frames(frames)
     l_pred, l_sig, l_aux, st_, star = forward_views(
