@@ -1,0 +1,15 @@
+# enc_ln2: enc_lm2 with standardised targets.
+# What happened in enc_lm1, enc_lms1 and enc_lm2: the targets shrank to one point. Their spread went from
+# 0.11 at step 100 to 0.002 at step 5,000, the prediction R2 stayed below 0, and the runs ended in NaN.
+# SIGReg did not stop it: it stayed at its largest value (2.01) and its gradient is near 0 when the spread
+# is near 0.
+# How it differs from enc_lm2:
+# - target_norm = true: the targets are standardised (mean 0, std 1) with the statistics of the real
+#   points of the batch. The prediction loss cannot shrink them any more. SIGReg now only shapes them.
+# Watch in the log: lejepa_pred_r2 must go above 0 (0 = the predictor gives the mean target), and
+# lejepa_tied_within must stay near 1.
+extends = "enc_lm2.toml"
+wandb_group = "lejepa"
+
+[jepa]
+target_norm = true      # standardise the targets over the batch

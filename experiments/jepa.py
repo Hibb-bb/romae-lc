@@ -121,6 +121,7 @@ class TokenJEPA(nn.Module):
         star_pool: str = "mean",
         target_tied: bool = False,
         target_input: str = "values",
+        target_norm: bool = False,
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -185,6 +186,16 @@ class TokenJEPA(nn.Module):
         tied_in = 1 if self.target_input == "mag" else int(n_channels)
         self.tied = nn.Sequential(nn.Linear(tied_in, proj_hidden), nn.GELU(), nn.Linear(proj_hidden, proj_hidden), nn.GELU(),
                                   nn.Linear(proj_hidden, self.proj_dim)) if self.target_tied else None  # fmt: skip
+        # target_norm: the output of ``tied`` is standardised (mean 0, std 1 per dimension) with the statistics
+        # of the real points of the batch, as in batch norm without weights. Running statistics serve outside
+        # training. So the prediction loss cannot shrink the targets to one point. SIGReg alone did not stop
+        # that: its gradient vanishes when the spread is near 0 (runs enc_lm1, enc_lms1, enc_lm2).
+        self.target_norm = bool(target_norm)
+        if self.target_norm and not self.target_tied:
+            raise ValueError("target_norm needs the tied target (target_tied=True)")
+        if self.target_norm:
+            self.register_buffer("tied_mean", torch.zeros(self.proj_dim))
+            self.register_buffer("tied_var", torch.ones(self.proj_dim))
 
     # ---- what the loaders, probes and the pretraining script read
     @property
@@ -197,7 +208,8 @@ class TokenJEPA(nn.Module):
                     # only when it is not the default, so older code still loads the checkpoints of older recipes
                     **({"star_pool": self.star_pool} if self.star_pool != "mean" else {}),
                     **({"target_tied": True} if self.target_tied else {}),
-                    **({"target_input": self.target_input} if self.target_input != "values" else {}))
+                    **({"target_input": self.target_input} if self.target_input != "values" else {}),
+                    **({"target_norm": True} if self.target_norm else {}))
 
     @property
     def hparams(self) -> dict:
@@ -294,14 +306,29 @@ class TokenJEPA(nn.Module):
         if len(picked) == 0:
             raise ValueError("--jepa-init copied nothing")
 
-    def tied_target(self, values: torch.Tensor) -> torch.Tensor:
+    def tied_target(self, values: torch.Tensor, pad: torch.Tensor | None = None) -> torch.Tensor:
         """The tied target of every point: ``tied`` of its own value row. ``values [..., n_channels]`` gives
         ``[..., proj_dim]``. Float32, also under bf16 autocast. Always pass the whole value row: with
-        ``target_input == "mag"`` the cut to channel 0 (the magnitude) is made here."""
+        ``target_input == "mag"`` the cut to channel 0 (the magnitude) is made here.
+
+        With ``target_norm`` the result is standardised. In training, when ``pad`` (True at padding, the
+        shape of ``values`` without its last axis) is given, the mean and variance are those of the real
+        points of this call, and the running statistics are updated. Otherwise the running statistics are used."""
         if self.target_input == "mag":
             values = values[..., :1]
         with torch.autocast(values.device.type, enabled=False):
-            return self.tied(values.float()).float()
+            t = self.tied(values.float()).float()
+            if not self.target_norm:
+                return t
+            if self.training and pad is not None and int((~pad).sum()) > 1:
+                real = t[~pad]
+                mean, var = real.mean(0), real.var(0)
+                with torch.no_grad():
+                    self.tied_mean.lerp_(mean.detach(), 0.01)
+                    self.tied_var.lerp_(var.detach(), 0.01)
+            else:
+                mean, var = self.tied_mean, self.tied_var
+            return (t - mean) / (var + 1e-8).sqrt()
 
     def _decode(self, x_enc, v_pos, v_pad, q_pos, q_pad, f=None):
         """The predictor: encoder outputs (CLS included) plus a mask token at each query position, with the
@@ -485,7 +512,7 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
     tied = model.target_tied
     if tied:
         # targets in the window layout: the tied network on every point's own values
-        T = model.tied_target(values)  # [b, n, D]
+        T = model.tied_target(values, pad)  # [b, n, D]
         D = T.shape[-1]
         has_t = keeps[:n_glob].any(0)  # the points in at least one global view, as without the option
     else:

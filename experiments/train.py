@@ -121,7 +121,7 @@ REMOVED_OPTIONS = dict(
 VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_thin=0, view_keep_thin=0.12, star_pool="mean")
 #: The same for the tied target (``--target-tied``): a checkpoint without the flag resumes with it off.
 #: ``--target-input``: a checkpoint from before the flag resumes with "values" (the whole value row).
-TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values")
+TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False)
 
 
 def check_resumable(ckpt: dict) -> None:
@@ -229,6 +229,8 @@ def add_train_args(parser) -> None:
     g.add_argument("--target-input", choices=["values", "mag"], default="values",
                    help="--target-tied: what the target network reads. values: the whole value row (magnitude, error). "
                         "mag: only the magnitude, so the error (almost the same for every point of a star) cannot be in the target")
+    g.add_argument("--target-norm", action="store_true",
+                   help="--target-tied: standardise the targets (mean 0, std 1) with the statistics of the batch, so the prediction loss cannot shrink them to one point")
     g.add_argument("--jepa-init", default=None, help="warm start the JEPA encoder (and the target copy) from this masked-autoencoder mae.pt")
     g.add_argument("--eval-every", type=int, default=2500)
     g.add_argument("--ckpt-every", type=int, default=1000)
@@ -284,6 +286,8 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
         parser.error("--target-tied needs --jepa --jepa-no-ema")
     if args.target_input != "values" and not args.target_tied:
         parser.error("--target-input mag needs --target-tied")
+    if args.target_norm and not args.target_tied:
+        parser.error("--target-norm needs --target-tied")
     if args.views_predict == "local" and args.views[1] < 1:
         parser.error("--views-predict local needs at least one local view (--views)")
     resolve_model_args(args)
@@ -387,6 +391,7 @@ def build_model(args, ckpt, spec: TokenSpec, ladder: Ladder, fail: Callable) -> 
             **(dict(star_proj=args.star_proj, star_slices=args.star_slices, star_pool=args.star_pool) if args.star_weight > 0 else {}),
             **(dict(target_tied=True) if args.target_tied else {}),
             **(dict(target_input=args.target_input) if args.target_input != "values" else {}),
+            **(dict(target_norm=True) if args.target_norm else {}),
         )  # fmt: skip
         if args.jepa_no_ema and (args.jepa_proj <= 0 or args.jepa_recon_weight > 0 or args.forecast_tail is not None):
             fail("--jepa-no-ema needs --jepa-proj > 0 and no reconstruction or forecast tail")

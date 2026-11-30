@@ -426,7 +426,7 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values")
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False)
 
 
 def test_target_tied_needs_no_ema(capsys):
@@ -581,3 +581,47 @@ def test_within_share():
     pad0 = torch.zeros(6, 30, dtype=torch.bool)
     assert within_share(inside, pad0) > 1 - 1e-9
     assert within_share(torch.zeros(6, 30, 3), pad0) == 0.0
+
+
+# --------------------------------------------------------------------------------- standardised targets
+
+
+@pytest.fixture(scope="module")
+def ln1_run(tmp_path_factory):
+    """A toy training run of the enc_ln1 recipe (magnitude only, 1 wide, standardised targets)."""
+    out = tmp_path_factory.mktemp("ln1") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_ln1.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_norm_recipes_differ_from_their_parents_in_one_setting():
+    load = lambda n: vars(apply_recipe(train.build_parser(), ["--recipe", str(RECIPES / f"{n}.toml")]))
+    for child, parent in (("enc_ln1", "enc_lm1"), ("enc_lns1", "enc_lms1"), ("enc_ln2", "enc_lm2")):
+        c, p = load(child), load(parent)
+        assert {k for k in c if c[k] != p[k]} == {"recipe", "target_norm"} and c["target_norm"] is True
+
+
+def test_standardised_targets(ln1_run, lm1_run):
+    enc, meta = load_encoder(str(ln1_run / "mae.pt"), "cpu")
+    model = enc.model
+    assert model.target_norm and model.target_input == "mag" and model.proj_dim == 1
+    values, positions, pad, periods = token_batch(meta.spec.n_channels)
+    assert pad.any()
+    model.train()
+    before = model.tied_mean.clone()
+    big = values.clone()
+    big[pad] = 1e3  # padding must not be in the statistics
+    t = model.tied_target(big, pad)[~pad]
+    assert abs(float(t.mean())) < 1e-4 and abs(float(t.std()) - 1) < 1e-3
+    assert not torch.equal(before, model.tied_mean)  # the running statistics moved
+    model.eval()
+    fixed = model.tied_mean.clone()
+    a, b = model.tied_target(values, pad), model.tied_target(values)
+    assert torch.equal(a, b) and torch.equal(fixed, model.tied_mean)  # outside training: the running statistics, unchanged
+    # the log: the spread of the targets is 1 at every step, whatever the prediction loss does
+    tr = rows(ln1_run, "train")
+    assert tr and all(abs(r["lejepa_tied_std"] - 1) < 0.05 for r in tr)
+    ckpt = torch.load(ln1_run / "mae.pt", map_location="cpu", weights_only=False)
+    assert ckpt["jepa"]["target_norm"] is True and "tied_mean" in ckpt["state_dict"] and "tied_var" in ckpt["state_dict"]
+    old = torch.load(lm1_run / "mae.pt", map_location="cpu", weights_only=False)
+    assert "target_norm" not in old["jepa"] and "tied_mean" not in old["state_dict"]
