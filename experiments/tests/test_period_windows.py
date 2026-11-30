@@ -249,3 +249,18 @@ def test_period_side_reads_the_files(runs, tmp_path):
     done = subprocess.run([str(python), "-m", "period.score", runs["toy_a"]["cands"], "--points", str(tmp_path / "points_other.parquet"),
                            "--fig", "none"], cwd=REPO, env=env, capture_output=True, text=True, timeout=300)
     assert done.returncode == 2 and "OTHER POINTS" in done.stdout and "STOP" in done.stdout
+
+
+def test_whole_light_curve_rules_to_combine_windows():
+    import torch
+    from experiments.eval.period_whole import combine
+
+    logits = torch.tensor([[0.0, 4.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [5.0, 0.0, 0.0]])
+    owner = torch.tensor([0, 0, 0, 1])  # star 0 has three windows, star 1 has one
+    out = combine(logits, owner, 2)
+    assert set(out) == {"avg", "avgp", "best"} and all(v.shape == (2, 3) for v in out.values())
+    assert torch.allclose(out["avg"][0], torch.tensor([0.0, 4 / 3, 2 / 3], dtype=torch.float64))
+    assert torch.allclose(out["avgp"][0].exp(), torch.softmax(logits[:3].double(), -1).mean(0))
+    assert torch.equal(out["best"][0], logits[0].double())  # the window with the largest peak probability
+    for v in out.values():  # a star with one window: every rule gives that window's first choice
+        assert int(v[1].argmax()) == 0

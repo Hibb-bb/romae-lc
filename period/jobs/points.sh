@@ -39,6 +39,8 @@
 #               per band; it is the one to compare with the model at N = 16.
 #   BANDS       merge or split (default merge: all bands as one series, so every point is used)
 #   BACKEND     cpu or gpu for the cuPeriod methods (default cpu)
+#   NIFTY_BACKEND  cpu or gpu for the nifty-ls methods (default cpu)
+#   For whole light curves (experiments/jobs/period_whole.sh): LABEL=whole BACKEND=gpu NIFTY_BACKEND=gpu
 #   RUN_ARGS    extra flags for period.run_points (for example "--double-threshold 3")
 #   SCORE_ARGS  extra flags for period.score
 #   MISMATCH    what to do with a candidates file that was NOT made from this points file
@@ -68,7 +70,7 @@ MODELS=${MODELS:-$(ls $DIR/model_*_${SPLIT}_${TAG}.parquet 2>/dev/null | tr '\n'
 st=0
 if [ "${SCORE_ONLY:-0}" != 1 ]; then
     python -m period.run_points --points "$POINTS" --out "$OUT" --bands "${BANDS:-merge}" \
-        --backend "${BACKEND:-cpu}" --nifty-backend cpu ${METHODS:+--methods "$METHODS"} ${RUN_ARGS:-} || st=$?
+        --backend "${BACKEND:-cpu}" --nifty-backend "${NIFTY_BACKEND:-cpu}" ${METHODS:+--methods "$METHODS"} ${RUN_ARGS:-} || st=$?
 fi
 if [ $st = 0 ]; then
     python -m period.score "$OUT" $MODELS --points "$POINTS" \
