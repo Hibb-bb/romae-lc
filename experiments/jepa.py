@@ -364,7 +364,10 @@ class TokenJEPA(nn.Module):
                 pt.mul_(m).add_(pc.detach(), alpha=1.0 - m)
         return m
 
-    def forward(self, values, positions, pad_mask=None, mask=None) -> MAEOutput:
+    def forward(self, values, positions, pad_mask=None, mask=None, freq=None) -> MAEOutput:
+        """``freq [B]`` (cycles per day, optional): the frequency of the predictor's phase rope. By default it is
+        the context encoder's own frequency. Giving one asks "how well are the hidden points predicted if the
+        period were this?" (:mod:`experiments.eval.period_energy`)."""
         enc = self.context
         b, n, _ = values.shape
         if pad_mask is None:
@@ -409,7 +412,7 @@ class TokenJEPA(nn.Module):
         pad = torch.cat([v_pad, m_pad], dim=1)
         if self.phase_rope:
             # as RoMAE's decoder does with phase_rope: the phase in cycles at the context encoder's own frequency
-            f = spectral_frequency(enc.spectral, None, self.phase_freq)
+            f = spectral_frequency(enc.spectral, freq, self.phase_freq)
             t_days = (pos[:, 0].float() - 1.0) * enc.spectral.time_scale
             pos = torch.cat([pos, (f[:, None] * t_days)[:, None].to(pos.dtype)], 1)
         x = enc.decoder(x, enc.decoder_rope.prepare(pos), attention_mask(pad))
