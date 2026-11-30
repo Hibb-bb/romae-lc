@@ -129,6 +129,46 @@ sides exchange candidate files, format in `period/README.md`).
 - False-alarm rate: on stars with no periodic signal, how often the model reports a confident period.
   Needs a confidence score (peak probability, entropy of the scores) and stars without a period.
 
+## How astronomers score period finders (read 2026-11-30)
+
+Read through ar5iv / the publisher page by helper agents; figures were not seen, and parts of VanderPlas
+2018 (sections 4.2 to 6.2) and of the FPW appendices were not read.
+
+- Graham et al. 2013 (MNRAS 434, 3423), the standard comparison of 11 methods on ASAS, CRTS, MACHO:
+  one period per method (top 1). Correct when `|P_found - P_true| / P_true <= dphi * P_true / T`, with T
+  the time span of the star. That is a tolerance in FREQUENCY, `dphi / T`: the fold may drift by at most
+  dphi cycles over the whole light curve. Cut-offs 1e-5, 1e-4, 1e-3 per day for a 10-year span (dphi =
+  1/27, 10/27, 100/27). Harmonics: integer multiples and sub-multiples count, same tolerance. Both "exact"
+  and "with harmonics" are shown. No credit for one-day aliases. Results against magnitude, number of
+  observations, period, class, scatter; accuracy against run time. Their headline: at best about 50 %
+  exact, about 70 % with harmonics. Lomb-Scargle on eclipsing binaries: about 4 %, about 50 % after
+  doubling for stars classified as eclipsing (the accepted fix, after Dubath et al. 2011).
+- VanderPlas & Ivezic 2015 (multiband periodogram, RR Lyrae, LSST simulation): report top 1 AND top 5
+  ("the true period is among the top five peaks"). Sparse test: 11 points per band. Misses are sorted by
+  kind (beat alias with one day, multiplicative alias), not counted as right.
+- Chen et al. 2020 (ZTF periodic catalogue): Lomb-Scargle, FAP < 0.001, at least 20 detections, a 4th-order
+  Fourier refit; says Lomb-Scargle gives half periods for most eclipsing binaries; accuracy = agreement
+  with other catalogues per class (about 99 % except LPVs and delta Scuti).
+- VanderPlas 2018: the highest peak is the true period in under half of his simulated cases; check the
+  peaks at f/2, f/3 and at f +- n per day, then fit a fuller model to the top few candidates; measure
+  detection efficiency by injecting signals; the FAP does not say that the period is right.
+- FPW (Finkbeiner, Prince & Whitebook 2025): no recovery study. Predicted significance against
+  Lomb-Scargle for sine and box shapes, two ZTF examples, and timing against astropy's fast
+  Lomb-Scargle on one CPU. The comparison with other methods is left to their paper II. CPU code:
+  github.com/Sewhitebook/FPW (MIT); GPU code on request.
+
+What we change in our scoring:
+
+1. Add Graham's tolerance (frequency tolerance `dphi / T`, three cut-offs) next to the relative ones. A
+   relative 1 % is loose for short periods: 0.3 d over 250 d is 8 cycles of drift. On whole light curves
+   our 0.1 % grid cannot meet it, so there the pipeline (our candidates, then a classical refine) is needed.
+2. Headline: top 1, exact and with integer harmonics, side by side. Top 5 next to it (precedent:
+   VanderPlas & Ivezic 2015). One-day aliases: a breakdown of the misses, not a score.
+3. The strongest baseline for eclipsing binaries: Lomb-Scargle doubled for stars of the eclipsing class
+   (class known), next to our blind doubling rule.
+4. Curves against number of points, magnitude, period, amplitude and class; the found-against-true plot.
+5. Note in the sparse test that catalogues ask for at least 20 detections.
+
 ## Steps
 
 1. **Baselines installed and run on ZTF** — done (commits b0e380e, d6957a2, 82eb5e7; job 3672855).
