@@ -12,6 +12,7 @@ target (spectral aux loss, phase-band mask) and a probe target.
 from __future__ import annotations
 
 import argparse
+import os
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -20,9 +21,11 @@ import numpy as np
 from src import CLASSES, DEFAULT_SURVEYS, PC_BANDS, PC_SURVEYS, Record, load_pc, normalize, simulate, wavelengths_for
 
 
-DATA_ROOT = "/projects/bfrf/data/PC_matches/ZTFxPC"
+#: The folder that holds the PC_matches sets. On another machine: ``export PC_MATCHES=/path/to/PC_matches``.
+PC_MATCHES = os.environ.get("PC_MATCHES", "/projects/bfrf/data/PC_matches").rstrip("/")
+DATA_ROOT = f"{PC_MATCHES}/ZTFxPC"
 #: One row per star seen by at least two of ZTF, ATLAS and ASAS-SN (the cross-survey evaluation).
-MIN2_ROOT = "/projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2"
+MIN2_ROOT = f"{PC_MATCHES}/ZTF-ATLAS-ASASSN-min2"
 
 
 LABEL_FIELD = "class_str"

@@ -18,12 +18,12 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from experiments.data import data_args_from, load_data
+from experiments.data import DATA_ROOT, data_args_from, load_data
 from experiments.utils import resolve_old_path
 from experiments.windows import WindowDataset, make_collate
 
 #: The data root the per-token and forecast jobs passed by hand (ZTFxPC).
-ZTFXPC = "/projects/bfrf/data/PC_matches/ZTFxPC"
+ZTFXPC = DATA_ROOT
 #: Period tolerances of the hit rates: within 10 %, 1 %, 0.1 %, 0.01 %.
 TOL = (0.1, 0.01, 0.001, 1e-4)
 
