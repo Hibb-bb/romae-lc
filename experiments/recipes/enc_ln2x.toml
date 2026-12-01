@@ -1,0 +1,10 @@
+# enc_ln2x: enc_ln2 without the error as an input. A control (see enc_j1x for the reason).
+# In enc_ln2 the target already reads only the brightness. Here the encoder and the predictor get no error
+# either.
+# How it differs from enc_ln2:
+# - err_input = "zero": the second value channel is 0 for every point.
+extends = "enc_ln2.toml"
+wandb_group = "no_err"
+
+[model]
+err_input = "zero"      # the model gets no error

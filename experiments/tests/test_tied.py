@@ -625,3 +625,34 @@ def test_standardised_targets(ln1_run, lm1_run):
     assert ckpt["jepa"]["target_norm"] is True and "tied_mean" in ckpt["state_dict"] and "tied_var" in ckpt["state_dict"]
     old = torch.load(lm1_run / "mae.pt", map_location="cpu", weights_only=False)
     assert "target_norm" not in old["jepa"] and "tied_mean" not in old["state_dict"]
+
+
+# ------------------------------------------------------------------ the control without the error (--err-input zero)
+
+
+def test_err_zero_channel_and_spec():
+    import numpy as np
+    from experiments.windows import TokenSpec, sigma_of
+
+    rng = np.random.default_rng(0)
+    frames = [(np.sort(rng.uniform(0, 250, n)).astype(np.float32), rng.normal(size=n).astype(np.float32),
+               rng.integers(0, 2, n), rng.uniform(0.01, 0.1, n).astype(np.float32)) for n in (20, 31)]  # fmt: skip
+    kw = dict(band_wavelengths={0: 4800.0, 1: 6400.0}, time_scale=1.0)
+    on, off = TokenSpec(kw, (-3.0, 0.5)), TokenSpec(kw, (-3.0, 0.5), err_zero=True)
+    a, b = on.tokens(frames), off.tokens(frames)
+    assert a.values.shape == b.values.shape and a.values.shape[-1] == 2
+    assert torch.equal(a.values[..., 0], b.values[..., 0])  # the brightness is untouched
+    assert float(b.values[..., 1].abs().max()) == 0.0  # no error reaches the model
+    assert float(a.values[..., 1].abs().max()) > 0.0
+    assert torch.allclose(sigma_of(a, on)[~a.pad_mask], sigma_of(b, off)[~b.pad_mask], rtol=1e-4)  # the evaluation still has it
+    assert "err_zero" not in on.to_dict()  # old checkpoints and new default ones look the same
+    assert TokenSpec.from_dict(off.to_dict()).err_zero and not TokenSpec.from_dict(on.to_dict()).err_zero
+
+
+def test_no_err_recipes_differ_only_in_err_input():
+    from experiments.recipe import read_recipe
+
+    for name, base in (("enc_j1x", "enc_j1"), ("enc_le2x", "enc_le2"), ("enc_ln2x", "enc_ln2")):
+        new, old = read_recipe(f"experiments/recipes/{name}.toml"), read_recipe(f"experiments/recipes/{base}.toml")
+        diff = {k for k in set(new) | set(old) if new.get(k) != old.get(k)}
+        assert diff == {"err_input", "wandb_group"}, (name, diff)

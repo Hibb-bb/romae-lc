@@ -52,6 +52,7 @@ import torch
 from experiments.checkpoint import load_encoder
 from experiments.data import data_args_from, load_data
 from experiments.eval.common_eval import ZTFXPC, eval_device, fourier_forecast, run_name, spectral_layers, window_dataset, window_loader, write_json, zstats
+from experiments.windows import sigma_of
 from experiments.masks import forecast_tail_mask
 from src.model import spectral_frequency
 
@@ -137,6 +138,7 @@ def collect(model, ds, spec, window, recs, mode, dev):
     for b in loader:
         tok = b["tokens"]
         values, positions, pad = tok.values.to(dev), tok.positions.to(dev), tok.pad_mask.to(dev)
+        sig_all = sigma_of(tok, spec).to(dev)  # the true error, also when the model gets none
         t_days = (positions[:, 0].float() - 1.0) * ts
         if mode.pgap:
             per = torch.tensor([float(recs[int(o)].period or float("nan")) for o in b["obj"]], device=dev)
@@ -162,7 +164,7 @@ def collect(model, ds, spec, window, recs, mode, dev):
         t_last = torch.where(vis, t_days, torch.full_like(t_days, -1e9)).max(1).values
         h_t, h_tail = split(t_days), split(tail)
         h_m = split(values[..., 0].float())
-        h_sig = torch.exp(split(values[..., 1].float()) * sd + mu)
+        h_sig = split(sig_all)
         if mode.gap:  # distance to the nearest visible token; visible tokens within 15 d
             dist = (h_t[:, :, None] - t_days[:, None, :]).abs().masked_fill(~vis[:, None, :], 1e9)
             h_dt = dist.min(2).values
@@ -181,7 +183,7 @@ def collect(model, ds, spec, window, recs, mode, dev):
                            recon=model.last_recon[..., 0] if model.recon_head is not None else torch.full_like(out.pred[..., 0], float("nan")),
                            pred=out.pred, target=out.target).items():
             H[k_].append(v_[keep].cpu() if k_ in ("star", "win") else v_[keep].float().cpu())
-        tv, mv, sv = t_days.cpu().numpy(), values[..., 0].float().cpu().numpy(), torch.exp(values[..., 1].float() * sd + mu).cpu().numpy()
+        tv, mv, sv = t_days.cpu().numpy(), values[..., 0].float().cpu().numpy(), sig_all.cpu().numpy()
         vv = vis.cpu().numpy()
         for r in range(bsz):
             W["t"].append(tv[r][vv[r]]); W["m"].append(mv[r][vv[r]]); W["sig"].append(sv[r][vv[r]])

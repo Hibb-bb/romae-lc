@@ -59,6 +59,13 @@ def add_model_args(parser) -> None:
         action="store_true",
         help="single-channel encoder (ablation)",
     )
+    g.add_argument(
+        "--err-input",
+        choices=("log", "zero"),
+        default="log",
+        help="log: the second value channel is the standardised log error of the point. zero: it is 0 for "
+        "every point, so the model gets no error (control; shapes and evaluation scripts stay the same)",
+    )
 
 
 def resolve_model_args(args) -> argparse.Namespace:

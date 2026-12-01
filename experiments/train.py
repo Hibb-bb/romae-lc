@@ -334,7 +334,7 @@ def build_tokens(args, ckpt, data, out: Path) -> tuple[Ladder, TokenSpec]:
         ladder = get_ladder(args, data["train"], out, rope_geometry(args))
         print(ladder.summary or "ladder reused", f"({time.time() - t0:.0f}s)")
         stats = None if args.no_err_channel else err_stats(data["train"])
-        spec = TokenSpec(dict(band_wavelengths=data.wavelengths, time_scale=ladder.time_scale), stats)
+        spec = TokenSpec(dict(band_wavelengths=data.wavelengths, time_scale=ladder.time_scale), stats, err_zero=args.err_input == "zero")
     return ladder, spec
 
 

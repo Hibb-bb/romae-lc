@@ -37,24 +37,28 @@ def err_stats(records: Sequence[Record]) -> tuple[float, float]:
     return float(logs.mean()), float(logs.std() + 1e-6)
 
 
-def err_channel(tokens: Tokens, stats: tuple[float, float]) -> Tokens:
+def err_channel(tokens: Tokens, stats: tuple[float, float], zero: bool = False) -> Tokens:
     """Two-channel token values ``(m, (log sigma - mu) / sd)`` from the flux
-    channel and ``Tokens.extras`` (the per-point sigma); 0 on padding."""
+    channel and ``Tokens.extras`` (the per-point sigma); 0 on padding.
+
+    ``zero``: the second channel is 0 for every point, so the model gets no error (the control of
+    ``--err-input zero``). The shapes stay the same and ``Tokens.extras`` still holds the sigma, for
+    the evaluation only."""
     if tokens.extras is None:
         raise ValueError("tokens carry no extras: cut frames with with_err=True")
     mu, sd = stats
     e = (tokens.extras.clamp_min(1e-12).log() - mu) / sd
-    e = e.masked_fill(tokens.pad_mask, 0.0)
+    e = torch.zeros_like(e) if zero else e.masked_fill(tokens.pad_mask, 0.0)
     values = torch.cat([tokens.values[..., :1], e[..., None]], -1)
     return Tokens(values, tokens.positions, tokens.pad_mask, tokens.extras)
 
 
-def collate_err_frames(batch: list[dict], err_stats=None, **tokenize_kwargs) -> dict:
+def collate_err_frames(batch: list[dict], err_stats=None, err_zero: bool = False, **tokenize_kwargs) -> dict:
     """:func:`~src.collate_frames` followed by :func:`err_channel` on
     every frame when ``err_stats`` is given."""
     out = collate_frames(batch, **tokenize_kwargs)
     if err_stats is not None:
-        out["frames"] = [err_channel(f, err_stats) for f in out["frames"]]
+        out["frames"] = [err_channel(f, err_stats, err_zero) for f in out["frames"]]
     return out
 
 
@@ -62,17 +66,19 @@ def collate_err_frames(batch: list[dict], err_stats=None, **tokenize_kwargs) -> 
 class TokenSpec:
     """How windows become tokens: the tokenizer keywords (band table and
     ``time_scale``) and the error-channel statistics (``None`` = single
-    channel)."""
+    channel). ``err_zero``: the error channel is there but holds 0 for every point (the model gets no
+    error; see :func:`err_channel`)."""
 
     tokenize: dict
     err_stats: tuple[float, float] | None = None
+    err_zero: bool = False
 
     @property
     def n_channels(self) -> int:
         return 1 if self.err_stats is None else 2
 
     def collate(self) -> Callable:
-        return partial(collate_err_frames, err_stats=self.err_stats, **self.tokenize)
+        return partial(collate_err_frames, err_stats=self.err_stats, err_zero=self.err_zero, **self.tokenize)
 
     def tokens(self, frames: Sequence[tuple]) -> Tokens:
         """Tokenize a list of ``(t, y, band[, err])`` windows, one per object."""
@@ -81,15 +87,25 @@ class TokenSpec:
         ]
         extras = cols[3] if len(cols) == 4 else None
         tok = tokenize(*cols[:3], extras=extras, **self.tokenize)
-        return err_channel(tok, self.err_stats) if self.err_stats else tok
+        return err_channel(tok, self.err_stats, self.err_zero) if self.err_stats else tok
 
     def to_dict(self) -> dict:
-        return dict(tokenize=dict(self.tokenize), err_stats=self.err_stats)
+        d = dict(tokenize=dict(self.tokenize), err_stats=self.err_stats)
+        return dict(d, err_zero=True) if self.err_zero else d  # the key is only there when it is on
 
     @classmethod
     def from_dict(cls, d: dict) -> "TokenSpec":
         stats = d.get("err_stats")
-        return cls(dict(d["tokenize"]), None if stats is None else tuple(stats))
+        return cls(dict(d["tokenize"]), None if stats is None else tuple(stats), bool(d.get("err_zero", False)))
+
+
+def sigma_of(tokens: Tokens, spec: "TokenSpec") -> torch.Tensor:
+    """The one-sigma error of every token ``[B, N]`` in standardised brightness units, for the evaluation.
+    With ``err_zero`` the value channel holds no error, so it is read from ``Tokens.extras``."""
+    if spec.err_zero:
+        return tokens.extras.float()
+    mu, sd = spec.err_stats
+    return torch.exp(tokens.values[..., 1].float() * sd + mu)
 
 
 # ------------------------------------------------------------------ frame sequences (training)

@@ -1,0 +1,11 @@
+# enc_le2x: enc_le2 without the error as an input. A control (see enc_j1x for the reason).
+# enc_le2 found a shortcut: about half of the variation in its loss space was "which star", and brightness
+# could not be read from it. The error channel is the easiest "which star" signal in the input.
+# Question: is the shortcut weaker without it? Watch the forecast card and token_spread.
+# How it differs from enc_le2:
+# - err_input = "zero": the second value channel is 0 for every point.
+extends = "enc_le2.toml"
+wandb_group = "no_err"
+
+[model]
+err_input = "zero"      # the model gets no error

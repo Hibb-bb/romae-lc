@@ -1,0 +1,14 @@
+# enc_j1x: enc_j1 without the error as an input. A control.
+# Question: does the model need the reported error of a point (mag_err)?
+# What was measured: inside one star and band the error moves by about 12 % and mostly follows the
+# brightness (median correlation 0.96). Between stars it differs by a factor of about 3.4. So the error
+# channel is close to one number per star. In the tied-target runs the target followed it and not the
+# brightness.
+# How it differs from enc_j1:
+# - err_input = "zero": the second value channel is 0 for every point. Shapes, loss and steps are the same.
+# Compare the test cards: class F1, period peak, forecast. If enc_j1x is as good, the error is dropped.
+extends = "enc_j1.toml"
+wandb_group = "no_err"
+
+[model]
+err_input = "zero"      # the model gets no error
