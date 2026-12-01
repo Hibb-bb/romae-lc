@@ -59,7 +59,9 @@ from period.peaks import pick_peaks, refine_peaks
 from period.points import merge_bands, points_id, read_points
 from period.run_baselines import Stopped, _stop, warm_up
 
-REFERENCE = ("ls_offset", "ls_double", "ls_offset_double", "prior", "prior_class")
+REFERENCE = ("ls_offset", "ls_double", "ls_offset_double", "prior", "prior_class", "fpw", "fpw5")
+#: Phase bins of the two FPW methods (Finkbeiner, Prince & Whitebook 2025). More bins suit eclipses, fewer suit sines.
+FPW_BINS = {"fpw": 20, "fpw5": 5}
 DEFAULT = "nifty_ls,ls_offset,nifty_ls_n2,mhaov,pdm,ce,bls,ls_double,ls_offset_double,prior,prior_class"
 
 
@@ -96,6 +98,32 @@ def run_ls_offset(bands: dict, grid, k: int, refine: bool = True) -> Result:
                       error=f"{type(exc).__name__}: {exc}"[:500])
     return Result(method="ls_offset", periods=1.0 / peak_f, scores=power[idx], seconds=time.perf_counter() - start,
                   band="+".join(b for b in bands if bands[b][0].size), n_points=n, n_freq=grid.n, backend="finufft")
+
+
+def run_fpw(bands: dict, grid, k: int, refine: bool = True, method: str = "fpw") -> Result:
+    """Fast Periodicity Weighting (Finkbeiner, Prince & Whitebook 2025, PASP 137, 054504), the authors' public
+    CPU code (package ``fpwperiodic``, built from github.com/Sewhitebook/FPW). ``bands``: the merged bands
+    (all points as one series, each band minus its mean). ``fpw`` uses 20 phase bins, ``fpw5`` uses 5. The
+    peaks are picked and refined as for nifty_ls. The seconds are the periodogram, the peak picking and the
+    refinement, on one CPU core. A failure is recorded, not raised."""
+    t, y, e = bands[best_band(bands)]
+    n = int(t.size)
+    start = time.perf_counter()
+    try:
+        import fpw
+
+        freq = grid.frequency
+        power = np.asarray(fpw.run_fpw(np.ascontiguousarray(t - t.min(), dtype=np.float64), np.ascontiguousarray(y, dtype=np.float64),
+                                       np.ascontiguousarray(e, dtype=np.float64), np.ascontiguousarray(freq, dtype=np.float64),
+                                       FPW_BINS[method]), dtype=np.float64)
+        power = np.where(np.isfinite(power), power, -np.inf)
+        idx = pick_peaks(freq, power, k, baseline=grid.baseline)
+        peak_f = refine_peaks(freq, power, idx) if refine else freq[idx]
+    except Exception as exc:  # the run goes on with the next row
+        return Result(method=method, seconds=time.perf_counter() - start, n_points=n, n_freq=grid.n,
+                      error=f"{type(exc).__name__}: {exc}"[:500])
+    return Result(method=method, periods=1.0 / peak_f, scores=power[idx], seconds=time.perf_counter() - start,
+                  band="+".join(b for b in bands if bands[b][0].size), n_points=n, n_freq=grid.n, backend="fpw-cpu")
 
 
 def run_ls_double(bands: dict, grid, k: int, backend: str, refine: bool, threshold: float,
@@ -236,7 +264,9 @@ def main(argv=None) -> int:
                         out_rows.append(make_row(row.gaia_id, m, row.period, [], n_points=row.n_points,
                                                  error=grid_error, **common))
                         continue
-                    if m == "ls_offset":
+                    if m in FPW_BINS:
+                        res = run_fpw(merge_bands(row.bands), grid, args.k, not args.no_refine, m)
+                    elif m == "ls_offset":
                         res = done[m] = run_ls_offset(row.bands, grid, args.k, not args.no_refine)
                     elif m == "ls_offset_double":
                         if "ls_offset" not in done:

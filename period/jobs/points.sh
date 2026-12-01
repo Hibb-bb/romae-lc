@@ -37,6 +37,7 @@
 #   METHODS     comma list (default: nifty_ls,ls_offset,nifty_ls_n2,mhaov,pdm,ce,bls,ls_double,
 #               ls_offset_double,prior,prior_class). ls_offset is Lomb-Scargle with a free offset
 #               per band; it is the one to compare with the model at N = 16.
+#               Add fpw,fpw5 for Fast Periodicity Weighting (20 and 5 phase bins; CPU, one core).
 #   BANDS       merge or split (default merge: all bands as one series, so every point is used)
 #   BACKEND     cpu or gpu for the cuPeriod methods (default cpu)
 #   NIFTY_BACKEND  cpu or gpu for the nifty-ls methods (default cpu)
@@ -47,6 +48,9 @@
 #               (period.score compares the hash of the points in the notes of each file):
 #               skip (default here): leave it out, make the tables of the others, end with exit 3;
 #               stop: no tables, exit 2;  keep: score it anyway (not like for like)
+#   SUFFIX      a word added to the names of the files this job writes, so a run of more methods
+#               (for example SUFFIX=fpw METHODS=fpw,fpw5) does not replace the first classical file
+#   EXTRA       more candidates files to score with it (for example the first classical file)
 #   SCORE_ONLY  1: do not run the classical tools again, only the tables
 N=${SLURM_CPUS_PER_TASK:-16}
 export OMP_NUM_THREADS=$N OPENBLAS_NUM_THREADS=$N NUMBA_NUM_THREADS=$N PYTHONUNBUFFERED=1
@@ -59,7 +63,7 @@ TAG=$(echo "$SURVEYS" | tr ' ' '-')
 [ -n "${LABEL:-}" ] && TAG=${TAG}_$LABEL
 DIR=experiments/results/period_windows
 POINTS=${POINTS:-$DIR/points_${SPLIT}_${TAG}.parquet}
-OUT=period/results/classical_${SPLIT}_${TAG}.parquet
+OUT=period/results/classical_${SPLIT}_${TAG}${SUFFIX:+_$SUFFIX}.parquet
 if [ ! -f "$POINTS" ]; then
     echo "STOP: no points file $POINTS. Run experiments/jobs/period_windows.sh first."
     echo "exit 2"; exit 2
@@ -73,8 +77,8 @@ if [ "${SCORE_ONLY:-0}" != 1 ]; then
         --backend "${BACKEND:-cpu}" --nifty-backend "${NIFTY_BACKEND:-cpu}" ${METHODS:+--methods "$METHODS"} ${RUN_ARGS:-} || st=$?
 fi
 if [ $st = 0 ]; then
-    python -m period.score "$OUT" $MODELS --points "$POINTS" \
-        --mismatch "${MISMATCH:-skip}" --out "period/results/sparse_${SPLIT}_${TAG}.json" ${SCORE_ARGS:-} || st=$?
+    python -m period.score "$OUT" ${EXTRA:-} $MODELS --points "$POINTS" \
+        --mismatch "${MISMATCH:-skip}" --out "period/results/sparse_${SPLIT}_${TAG}${SUFFIX:+_$SUFFIX}.json" ${SCORE_ARGS:-} || st=$?
     [ $st = 3 ] && echo "The tables were made, but at least one candidates file was left out (see WARNING: OTHER POINTS above)."
     [ $st = 2 ] && echo "No tables: see STOP above."
 else

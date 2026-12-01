@@ -175,6 +175,7 @@ def main(argv=None):
     p.add_argument("--group", type=int, default=16, help="stars per timed group")
     p.add_argument("--batch-size", type=int, default=256, help="windows per encoder pass")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--label", default=None, help="a word for the file names, for example syn for a synthetic set (else two data roots with the same survey share a file)")
     p.add_argument("--out-dir", default=OUT_DIR)
     p.add_argument("--fresh", action="store_true", help="make the points file again")
     add_device_arg(p)
@@ -186,7 +187,7 @@ def main(argv=None):
         data = data or saved.get("data")
         surveys = surveys if surveys is not None else saved.get("surveys")
     surveys = survey_list(surveys)
-    tag = f"{a.split}_{survey_tag(surveys)}" + (f"_stars{a.max_stars}" if a.max_stars else "") + f"_{LABEL}"
+    tag = f"{a.split}_{survey_tag(surveys)}" + (f"_stars{a.max_stars}" if a.max_stars else "") + (f"_{a.label}" if a.label else "") + f"_{LABEL}"
     out_dir = Path(a.out_dir)
     points_path = out_dir / f"points_{tag}.parquet"
     if points_path.is_file() and not a.fresh:

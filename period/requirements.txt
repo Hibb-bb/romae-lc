@@ -59,3 +59,4 @@ typer==0.29.2
 typing-extensions==4.16.0
 typing-inspection==0.4.5
 tzdata==2026.6
+# FPW (Finkbeiner et al. 2025): no aarch64 wheel; built from source: uv pip install --python period/.venv/bin/python /projects/bfrf/hibb/external/FPW  (git clone https://github.com/Sewhitebook/FPW)

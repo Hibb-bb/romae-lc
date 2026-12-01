@@ -28,6 +28,7 @@ done
 args=(--ckpts "${ckpts[@]}" --surveys ${SURVEYS:-ZTF} --split "${SPLIT:-test}")
 [ -n "${DATA:-}" ] && args+=(--data "$DATA")
 [ -n "${MAX_STARS:-}" ] && args+=(--max-stars "$MAX_STARS")
+[ -n "${LABEL:-}" ] && args+=(--label "$LABEL")
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 st=0
 python -m experiments.eval.period_whole "${args[@]}" ${ARGS:-} || st=$?
