@@ -31,6 +31,13 @@ Shapes (``SHAPES``; each is a function of the phase in [0, 1) with peak-to-peak 
   two_periods   two sines with unrelated periods; the label is the stronger one (the weaker has 30 to 70 %)
   quasi         a sine whose phase drifts (a random walk of about 0.1 to 0.3 cycles over the time span)
   trend         a sine on a slow trend as large as 1 to 3 amplitudes over the time span
+  clock         the Clock Model of GMPDA (Barnett et al., arXiv:2201.07896, github.com/nnaisense/gmpda): events
+                at ``i * P + eps_i`` with independent ``eps_i ~ N(0, sigma^2)``; the jitter does NOT add up.
+                Here every event is a narrow dip (width 3 to 10 % of P), and sigma is 2 to 15 % of P.
+  clock_noise   the same with false events: ``beta`` times as many extra dips at uniform random times
+                (their noise level beta, here 0.1 to 1)
+  random_walk   the Random Walk Model of the same paper: ``s_(i+1) = s_i + N(P, sigma^2)``; the jitter adds
+                up, so the phase is lost over many cycles. sigma is 0.5 to 5 % of P.
 
 and, with ``--noise``, stars with NO signal (``class_str`` = ``noise`` or ``noise_trend``) for false alarms.
 They get the period 1.0 so that the loader keeps them; it means nothing.
@@ -113,7 +120,7 @@ def make_shape(name: str, rng: np.random.Generator):
 #: The shapes that are a fixed function of the phase.
 PHASE_SHAPES = ("sine", "harmonics", "sawtooth", "triangle", "square", "pulse", "transit", "eclipse", "contact", "twin", "double")
 #: The shapes that also depend on the time itself.
-TIME_SHAPES = ("modulated", "two_periods", "quasi", "trend")
+TIME_SHAPES = ("modulated", "two_periods", "quasi", "trend", "clock", "clock_noise", "random_walk")
 SHAPES = PHASE_SHAPES + TIME_SHAPES
 NOISE = ("noise", "noise_trend")
 
@@ -145,6 +152,27 @@ def signal(name: str, t: np.ndarray, period: float, span: float, rng: np.random.
     if name == "trend":
         size = float(rng.uniform(1, 3)) * rng.choice([-1, 1])
         return 0.5 * np.sin(TWO_PI * ph) + size * (t / max(span, 1e-9) - 0.5), dict(trend=size)
+    if name in ("clock", "clock_noise", "random_walk"):
+        width = float(rng.uniform(0.03, 0.10)) * period / 2.355
+        n = int(np.ceil(span / period)) + 4
+        if name == "random_walk":
+            sigma = float(rng.uniform(0.005, 0.05))
+            events = (ph0 - 2) * period + np.cumsum(rng.normal(period, sigma * period, int(n * 1.2) + 8))
+        else:
+            sigma = float(rng.uniform(0.02, 0.15))
+            events = np.sort((np.arange(n) - 2 + ph0) * period + rng.normal(0, sigma * period, n))
+        par = dict(jitter=sigma, dip_width=width / period * 2.355)
+        if name == "clock_noise":
+            beta = float(rng.uniform(0.1, 1.0))
+            n_false = int(round(beta * (span / period)))
+            events = np.sort(np.concatenate([events, rng.uniform(0, max(span, period), n_false)]))
+            par["beta"] = beta
+        j = np.searchsorted(events, t)
+        y = np.zeros_like(t)
+        for k in range(-3, 3):  # the dips are narrow: only the nearest events matter
+            e = events[np.clip(j + k, 0, events.size - 1)]
+            y += np.where((j + k >= 0) & (j + k < events.size), np.exp(-0.5 * ((t - e) / width) ** 2), 0.0)
+        return np.minimum(y, 1.5), par
     if name == "noise":
         return np.zeros_like(t), {}
     if name == "noise_trend":
