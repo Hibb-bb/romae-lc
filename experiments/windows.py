@@ -120,6 +120,9 @@ def add_frame_args(
         "99% of the ZTF records do)"
     )
     g.add_argument("--window", type=float, default=window, help="window, days")
+    g.add_argument("--windows", type=float, nargs="+", default=None, metavar="DAYS",
+                   help="training only: every training window takes its length from this list (among the lengths the star's "
+                   "time span can host), still with at most --max-tokens points. Validation and every test card keep --window")
     g.add_argument(
         "--advance",
         type=float,
@@ -142,6 +145,7 @@ def frame_config(args, n_frames: int | None = None) -> FrameConfig:
         min_tokens=args.min_tokens,
         max_tokens=args.max_tokens,
         with_err=True,
+        windows=tuple(args.windows) if getattr(args, "windows", None) else None,
     )
 
 

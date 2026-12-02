@@ -89,8 +89,16 @@ class FrameConfig:
     max_tries: int = 20
     resample: bool = False
     with_err: bool = False
+    #: Training only (:func:`sample_frames`): every draw takes its window length from this list, among the
+    #: lengths the record can host; None = always ``window``. ``window`` stays the length of every grid
+    #: (:func:`frame_grid`), so evaluations are not changed by it.
+    windows: tuple[float, ...] | None = None
 
     def __post_init__(self):
+        if self.windows is not None:
+            self.windows = tuple(float(w) for w in self.windows)
+            if not self.windows or min(self.windows) <= 0:
+                raise ValueError(f"windows must be positive lengths in days, got {self.windows}")
         if self.n_frames < 1:
             raise ValueError(f"n_frames must be >= 1, got {self.n_frames}")
         if self.window <= 0:
@@ -179,6 +187,9 @@ def sample_frames(record: Record, cfg: FrameConfig, rng: np.random.Generator):
     t = record.t.astype(np.float64)
     n_frames, window = cfg.n_frames, float(cfg.window)
     t_min, span = (t.min(), t.max() - t.min()) if record.n else (0.0, 0.0)
+    if cfg.windows:  # one length per draw, among those the record can host (else the base window)
+        fit = [w for w in cfg.windows if w * (1.0 + (n_frames - 1) * cfg.advance[0]) <= span] or [window]
+        window = float(fit[int(rng.integers(len(fit)))])
     best = None  # (min count, advances, starts, masks)
     for _ in range(cfg.max_tries):
         d = rng.uniform(*cfg.advance, size=n_frames)
@@ -206,6 +217,7 @@ def sample_frames(record: Record, cfg: FrameConfig, rng: np.random.Generator):
         best = (0, d, starts, masks)
     _, d, starts, masks = best
     frames = _cut(record, t, masks, starts, cfg, rng, augment=True)
+    sample_frames.last_window = window  # the window length of this draw, days
     sample_frames.last_starts = np.asarray(starts, dtype=np.float64)  # record time (days) of every window's start, for the caller that needs it
     return frames, d.astype(np.float32).reshape(n_frames, 1)
 

@@ -31,6 +31,15 @@ from experiments.windows import TokenSpec, fuse_frames
 # ------------------------------------------------------------------ save
 
 
+def frames_dict(cfg) -> dict:
+    """``asdict(cfg)`` for the checkpoint. ``windows`` is only there when it is set, so a checkpoint of a
+    run without it looks as before."""
+    d = asdict(cfg)
+    if d.get("windows") is None:
+        d.pop("windows", None)
+    return d
+
+
 def mae_state(
     model: RoMAEForPreTraining, spec, cfg, ladder, classes, args, step, metrics=None
 ):
@@ -51,7 +60,7 @@ def mae_state(
             phase_freq=str(getattr(model, "phase_freq", "soft")),
         ),
         spec=spec.to_dict(),
-        frames=asdict(cfg),
+        frames=frames_dict(cfg),
         ladder=ladder.to_dict(),
         classes=list(classes),
         metrics=metrics,
@@ -71,7 +80,7 @@ def jepa_state(model: TokenJEPA, spec, cfg, ladder, classes, args, step, metrics
         mae=dict(decoder=asdict(model.dec_cfg), mask_ratio=model.mask_ratio, target_channels=model.target_channels),
         jepa=model.jepa_hparams,
         spec=spec.to_dict(),
-        frames=asdict(cfg),
+        frames=frames_dict(cfg),
         ladder=ladder.to_dict(),
         classes=list(classes),
         metrics=metrics,

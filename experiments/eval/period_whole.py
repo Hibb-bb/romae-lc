@@ -30,6 +30,7 @@ The first group runs once before the clock starts.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 import time
@@ -68,10 +69,20 @@ def whole_row(rec: Record) -> dict:
     )  # fmt: skip
 
 
-def star_frames(row: dict, cfg: FrameConfig, stride: float, seed: int, index: int) -> list[tuple]:
+def star_frames(row: dict, cfg: FrameConfig, stride: float, seed: int, index: int, windows=None) -> list[tuple]:
     """The windows of one star as the tokenizer takes them. The star is standardised on all its points.
     Windows with fewer than ``min_tokens`` points are left out; a star without any such window keeps its
-    fullest one."""
+    fullest one.
+
+    ``windows``: window lengths in days. The star is cut at every length that its time span can host (and
+    always at ``cfg.window``), and all these windows are returned together. None = only ``cfg.window``."""
+    if windows:
+        span = float(max(row["mjd"]) - min(row["mjd"])) if len(row["mjd"]) else 0.0
+        lengths = sorted({float(cfg.window)} | {float(w) for w in windows if w <= span})
+        out = []
+        for w in lengths:
+            out += star_frames(row, dataclasses.replace(cfg, window=w, windows=None), stride, seed, index)
+        return out
     t = (np.asarray(row["mjd"], dtype=np.float64) - float(row["window_start"])).astype(np.float32)
     y = (-np.asarray(row["mag"], dtype=np.float64)).astype(np.float32)
     err = np.asarray(row["mag_err"], dtype=np.float64).astype(np.float32)
@@ -105,10 +116,12 @@ def combine(logits: torch.Tensor, owner: torch.Tensor, n_stars: int) -> dict[str
 
 @torch.no_grad()
 def model_whole(ckpt, rows: list[dict], stride: float, k: int, min_sep: float, min_rayleigh: float, group: int,
-                batch_size: int, seed: int, dev) -> tuple[dict[str, list[dict]], dict]:  # fmt: skip
-    """The encoder of ``ckpt`` on the whole light curves. Returns ``({rule: candidate rows}, notes)``."""
+                batch_size: int, seed: int, dev, windows=None) -> tuple[dict[str, list[dict]], dict]:  # fmt: skip
+    """The encoder of ``ckpt`` on the whole light curves. Returns ``({rule: candidate rows}, notes)``.
+    ``windows``: see :func:`star_frames`; None = the lengths the checkpoint was trained with."""
     enc, meta = load_encoder(ckpt, dev)
     spec, cfg = meta.spec, meta.cfg
+    windows = (cfg.windows if windows is None else [w for w in windows if w > 0]) or None
     if not spectral_layers(enc):
         raise ValueError(f"{ckpt} has no spectral layer")
     name = run_name(ckpt)
@@ -121,7 +134,7 @@ def model_whole(ckpt, rows: list[dict], stride: float, k: int, min_sep: float, m
             t0 = time.perf_counter()
             frames, owner = [], []
             for j, row in enumerate(part):
-                f = star_frames(row, cfg, stride, seed, lo + j)
+                f = star_frames(row, cfg, stride, seed, lo + j, windows)
                 frames.extend(f)
                 owner.extend([j] * len(f))
             logits = []
@@ -155,6 +168,7 @@ def model_whole(ckpt, rows: list[dict], stride: float, k: int, min_sep: float, m
     notes = dict(ckpt=str(ckpt), step=meta.step, norm="star", k=k, min_sep=min_sep, min_rayleigh=min_rayleigh,
                  points_id=points_id(rows), p_min=layer.p_min, p_max=layer.p_max, n_bins=layer.n_bins,
                  min_tokens=cfg.min_tokens, max_tokens=cfg.max_tokens, ckpt_window=cfg.window, stride=stride,
+                 windows=list(windows) if windows else None,
                  group=group, windows_per_star_median=float(np.median(n_windows)), windows_total=int(np.sum(n_windows)),
                  device=str(dev), refine=True, seconds="end to end per star: windows, tokens, encoder, combining, peaks")  # fmt: skip
     return out, notes
@@ -169,6 +183,9 @@ def main(argv=None):
     p.add_argument("--max-stars", type=int, default=None)
     p.add_argument("--min-points", type=int, default=8)
     p.add_argument("--stride", type=float, default=0.25, help="spacing of the window starts, in windows")
+    p.add_argument("--windows", type=float, nargs="+", default=None, metavar="DAYS",
+                   help="window lengths to cut every star at (all windows of all lengths are combined). Default: the lengths the "
+                   "checkpoint was trained with (--windows of the run), else only its window. '--windows 0' = only its window")
     p.add_argument("--k", type=int, default=10)
     p.add_argument("--min-sep", type=float, default=0.005)
     p.add_argument("--min-rayleigh", type=float, default=3.0)
@@ -208,7 +225,7 @@ def main(argv=None):
     written = [str(points_path)]
     for ck in a.ckpts:
         t0 = time.time()
-        cands, notes = model_whole(ck, rows, a.stride, a.k, a.min_sep, a.min_rayleigh, a.group, a.batch_size, a.seed, dev)
+        cands, notes = model_whole(ck, rows, a.stride, a.k, a.min_sep, a.min_rayleigh, a.group, a.batch_size, a.seed, dev, a.windows)
         for rule, c in cands.items():
             out = out_dir / f"model_{run_name(ck)}_{rule}_{tag}.parquet"
             write_parquet(out, c, candidates_schema(), dict(notes, method=f"model:{run_name(ck)}:{rule}", rule=rule, points=str(points_path), points_meta=meta, command=" ".join(sys.argv)))

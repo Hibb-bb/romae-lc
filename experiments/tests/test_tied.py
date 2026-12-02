@@ -704,3 +704,87 @@ def test_loader_extra_share_and_balance():
     assert ld.sampler.num_samples == len(main)  # an epoch keeps its length
     seen = np.concatenate([b["index"].numpy() for b in ld])
     assert (seen >= len(main)).mean() > 0.1 and seen.max() < len(main) + len(extra)
+
+
+# ------------------------------------------------------------------ mixed window lengths (--windows)
+
+
+def _long_record(rng, span=2100.0, n=900):
+    import numpy as np
+    from src import Record
+
+    return Record(np.sort(rng.uniform(0, span, n)).astype(np.float32), rng.normal(size=n).astype(np.float32),
+                  np.full(n, 0.1, np.float32), rng.integers(0, 2, n), 0, 1.0)  # fmt: skip
+
+
+def test_windows_in_sample_frames():
+    import numpy as np
+    from src import FrameConfig
+    from src.frames import sample_frames
+
+    rng = np.random.default_rng(0)
+    rec = _long_record(rng)
+    base = FrameConfig(n_frames=1, window=250.0, advance=(1.0, 1.0), min_tokens=8, max_tokens=64, with_err=True)
+    a, _ = sample_frames(rec, base, np.random.default_rng(5))
+    b, _ = sample_frames(rec, FrameConfig(**{**base.__dict__, "windows": None}), np.random.default_rng(5))
+    assert all(np.array_equal(x, y) for x, y in zip(a[0], b[0]))  # off: the same draw as before
+    mixed = FrameConfig(**{**base.__dict__, "windows": (250.0, 500.0, 1000.0, 2000.0)})
+    seen = set()
+    for i in range(60):
+        f, _ = sample_frames(rec, mixed, np.random.default_rng(i))
+        w = sample_frames.last_window
+        seen.add(w)
+        assert f[0][0].max() < w and len(f[0][0]) <= 64  # times from the window start, inside it; the cap holds
+    assert seen == {250.0, 500.0, 1000.0, 2000.0}
+    short = _long_record(rng, span=600.0, n=300)
+    lengths = set()
+    for i in range(40):
+        sample_frames(short, mixed, np.random.default_rng(i))
+        lengths.add(sample_frames.last_window)
+    assert lengths == {250.0, 500.0}  # only the lengths that fit in the star's time span
+
+
+def test_local_views_scale_with_the_row():
+    from experiments.views import make_views
+
+    torch.manual_seed(0)
+    b, n = 64, 200
+    pad = torch.zeros(b, n, dtype=torch.bool)
+    positions = torch.zeros(b, 2, n)
+    spans = []
+    for extent in (240.0, 1900.0):
+        t = torch.sort(torch.rand(b, n) * extent, 1).values
+        torch.manual_seed(1)
+        keep = make_views(t, positions, pad, 0, 4, 0.5, (60.0, 200.0), 0.0, 250.0)
+        width = torch.stack([(torch.where(k, t, t.new_full(t.shape, -1e9)).max(1).values - torch.where(k, t, t.new_full(t.shape, 1e9)).min(1).values) for k in keep])
+        spans.append(float(width.median()))
+    assert spans[0] < 200.0  # a base window: a stretch of 60 to 200 days, as before
+    assert spans[1] > 3 * spans[0]  # a long row: longer by about the same factor
+
+
+def test_frames_dict_keeps_old_layout():
+    from experiments.checkpoint import frames_dict
+    from src import FrameConfig
+
+    base = FrameConfig(n_frames=1, window=250.0, advance=(1.0, 1.0), min_tokens=8, max_tokens=64, with_err=True)
+    assert "windows" not in frames_dict(base)
+    d = frames_dict(FrameConfig(**{**base.__dict__, "windows": (250.0, 500.0)}))
+    assert FrameConfig(**d).windows == (250.0, 500.0)
+
+
+def test_whole_curve_frames_at_several_lengths():
+    import numpy as np
+    from experiments.eval.period_whole import star_frames
+    from src import PC_BANDS, FrameConfig
+
+    rng = np.random.default_rng(0)
+    n = 800
+    mjd = np.sort(rng.uniform(58000, 59200, n))
+    row = dict(mjd=mjd.tolist(), mag=rng.normal(15, 0.2, n).tolist(), mag_err=np.full(n, 0.02).tolist(),
+               band=[PC_BANDS[0]] * n, window_start=float(mjd[0]), period_true=1.0)  # fmt: skip
+    cfg = FrameConfig(n_frames=1, window=250.0, advance=(1.0, 1.0), min_tokens=16, max_tokens=256, with_err=True)
+    one = star_frames(row, cfg, 0.25, 0, 0)
+    more = star_frames(row, cfg, 0.25, 0, 0, windows=(250.0, 500.0, 1000.0, 2000.0))
+    assert len(more) > len(one)  # 500 and 1000 days fit in 1200 days, 2000 does not
+    assert max(float(f[0].max()) for f in one) < 250.0 and max(float(f[0].max()) for f in more) > 500.0
+    assert max(float(f[0].max()) for f in more) < 1000.0 and all(len(f[0]) <= 256 for f in more)

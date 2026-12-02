@@ -1,0 +1,22 @@
+# enc_ln2c: enc_ln2 with mixed window lengths in training. Test C of the period plan.
+# Why: every run so far saw at most 250 days of a star at once. A 200-day period does not fit, and a
+# sparse star gives few points per window. On whole light curves the model's first candidate for an LPV
+# is near the true period but almost never within 1 % (0.08 exact against 0.44 for the classical tools).
+# One long window alone was tried before (enc_wholecurve, 2000 days, 1024 points): 4 to 6 points behind,
+# because a dense star is thinned too much. So the lengths are mixed.
+# How it differs from enc_ln2:
+# - windows = [250, 500, 1000, 2000]: every training window takes one of these lengths, among those the
+#   star's time span can host, still with at most 256 points. A local view's stretch grows by the same
+#   factor (60 to 200 days in a 250-day window, 480 to 1600 days in a 2000-day window).
+# - lam_max = 4000: the time encoding's longest wavelength is twice the longest window (the rule of every
+#   run; enc_ln2 has 500 days for its 250-day window). With 500 days, two points 500 days apart would look
+#   the same on its slowest channel. This also changes how 250-day windows are encoded, so it is part of
+#   the test.
+# Validation and the test card keep the 250-day window, so their numbers compare with enc_ln2.
+# The whole-light-curve test (experiments.eval.period_whole) cuts every star at all four lengths by itself.
+extends = "enc_ln2.toml"
+wandb_group = "period_recipe"
+
+[data]
+windows = [250.0, 500.0, 1000.0, 2000.0]
+lam_max = 4000.0

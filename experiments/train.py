@@ -41,7 +41,7 @@ import argparse
 import math
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -124,7 +124,7 @@ VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_th
 #: ``--target-input``: a checkpoint from before the flag resumes with "values" (the whole value row).
 TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False)
 #: The same for how the training stars are drawn: a checkpoint from before these flags resumes with them off.
-DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25)
+DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None)
 
 
 def check_resumable(ckpt: dict) -> None:
@@ -393,7 +393,7 @@ def build_loaders(args, data, cfg, spec, extra=()):
               f"the most drawn 1 % of the stars get {np.sort(w)[-max(1, len(w) // 100):].sum() / w.sum():.1%} of the draws")  # fmt: skip
     train_kept = [train[i] for i in loader.dataset.indices if i < n_main]
     val_sub = subset(val, args.val_objects, args.seed)
-    val_loader = frame_loader(val_sub, cfg, spec, args.batch_size, seed=args.seed)
+    val_loader = frame_loader(val_sub, replace(cfg, windows=None), spec, args.batch_size, seed=args.seed)  # validation: the base window
     val_kept = [val_sub[i] for i in val_loader.dataset.indices]
     return loader, val_loader, train_kept, val_kept
 
