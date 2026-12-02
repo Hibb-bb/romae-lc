@@ -1,10 +1,10 @@
 #!/bin/bash
 #SBATCH --job-name=train
-#SBATCH --account=bfrf-dtai-gh
-#SBATCH --partition=ghx4
+#SBATCH --account=p32593
+#SBATCH --partition=gengpu
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
-#SBATCH --gpus-per-node=1
+#SBATCH --gres=gpu:h100:1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=110g
 #SBATCH --time=12:00:00
@@ -36,6 +36,9 @@ export OMP_NUM_THREADS=8 PYTHONUNBUFFERED=1
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # fragmented GPU pool killed job 3638920
 # A checkout without its own .venv (this branch before the merge) uses the main checkout's.
 [ -d .venv ] || VENV=${VENV:-/projects/bfrf/hibb/romae-lc/.venv}
+# A machine without /projects/bfrf (Quest) keeps the PC_matches sets elsewhere; experiments/data.py
+# reads PC_MATCHES. Set it yourself to override.
+[ -d /projects/bfrf/data/PC_matches ] || export PC_MATCHES=${PC_MATCHES:-/projects/b1094/StarEmbed/data/PC_matches}
 source "${VENV:-.venv}/bin/activate"
 RECIPE=${1:?a recipe: a name in experiments/recipes or a .toml path}
 shift

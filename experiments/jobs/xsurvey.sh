@@ -1,10 +1,10 @@
 #!/bin/bash
 #SBATCH --job-name=xsurvey
-#SBATCH --account=bfrf-dtai-gh
-#SBATCH --partition=ghx4
+#SBATCH --account=p32593
+#SBATCH --partition=gengpu
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
-#SBATCH --gpus-per-node=1
+#SBATCH --gres=gpu:h100:1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=120g
 #SBATCH --time=12:00:00
@@ -33,15 +33,18 @@
 #               -> experiments/results/xsurvey_hand/FIT_to_SCORE/. With no RUN, only this is run.
 #   MAX_ROWS    rows per split for a quick smoke run (passed as --max-rows everywhere). The caches and the
 #               results then get the tag "_rowsN" in their names, so they never mix with the full ones.
-#   DATA        the data root (default /projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2)
+#   DATA        the data root (default $PC_MATCHES/ZTF-ATLAS-ASASSN-min2)
 #   EPOCHS      probe epochs (default 40; 2 with MAX_ROWS)
 #   CARD_ARGS   extra flags for experiments.eval.card_xsurvey
 #   RF_ARGS     extra flags for experiments.eval.rf_xsurvey (e.g. "--skip-hpo")
 #   VENV        the python environment (default .venv; without a .venv folder, /projects/bfrf/hibb/romae-lc/.venv)
 export OMP_NUM_THREADS=8 PYTHONUNBUFFERED=1 HF_DATASETS_DISABLE_PROGRESS_BARS=1
 [ -d .venv ] || VENV=${VENV:-/projects/bfrf/hibb/romae-lc/.venv}
+# A machine without /projects/bfrf (Quest) keeps the PC_matches sets elsewhere; experiments/data.py
+# reads PC_MATCHES. Set it yourself to override.
+[ -d /projects/bfrf/data/PC_matches ] || export PC_MATCHES=${PC_MATCHES:-/projects/b1094/StarEmbed/data/PC_matches}
 source "${VENV:-.venv}/bin/activate"
-DATA=${DATA:-/projects/bfrf/data/PC_matches/ZTF-ATLAS-ASASSN-min2}
+DATA=${DATA:-${PC_MATCHES:-/projects/bfrf/data/PC_matches}/ZTF-ATLAS-ASASSN-min2}
 SURVEYS="ZTF ASASSN ATLAS"
 ROWS=""; TAG=""
 if [ -n "${MAX_ROWS:-}" ]; then ROWS="--max-rows $MAX_ROWS"; TAG="_rows$MAX_ROWS"; fi
