@@ -788,3 +788,46 @@ def test_whole_curve_frames_at_several_lengths():
     assert len(more) > len(one)  # 500 and 1000 days fit in 1200 days, 2000 does not
     assert max(float(f[0].max()) for f in one) < 250.0 and max(float(f[0].max()) for f in more) > 500.0
     assert max(float(f[0].max()) for f in more) < 1000.0 and all(len(f[0]) <= 256 for f in more)
+
+
+# ------------------------------------------------------------------ SIGReg with a direction of length 0
+
+
+def test_sigreg_survives_a_zero_direction(monkeypatch):
+    from experiments import jepa
+
+    z = torch.randn(300, 1)
+    real = torch.randn
+
+    def randn_with_zero(*shape, **kw):
+        a = real(*shape, **kw)
+        if len(shape) == 2 and shape[0] == 1:  # the directions of a 1-wide space
+            a[0, 3] = 0.0
+        return a
+
+    torch.manual_seed(0)
+    before = jepa.sigreg(z, num_slices=64)
+    monkeypatch.setattr(torch, "randn", randn_with_zero)
+    torch.manual_seed(0)
+    z.requires_grad_(True)
+    after = jepa.sigreg(z, num_slices=64)
+    after.backward()
+    assert torch.isfinite(after) and torch.isfinite(z.grad).all()  # it was NaN before the fix
+    assert abs(float(after) - float(before)) < 0.05 * float(before) + 1e-6  # one direction of 64 changed
+
+
+def test_sigreg_unchanged_for_normal_directions():
+    from experiments import jepa
+
+    for d in (1, 2, 16):
+        z = torch.randn(200, d)
+        torch.manual_seed(1)
+        got = jepa.sigreg(z, num_slices=64)
+        torch.manual_seed(1)
+        A = torch.randn(d, 64)
+        A = A / A.norm(dim=0, keepdim=True)
+        tt = torch.linspace(0, 3.0, 17)
+        x = (z @ A)[..., None] * tt
+        err = (x.cos().mean(0) - torch.exp(-0.5 * tt**2)) ** 2 + x.sin().mean(0) ** 2
+        want = torch.trapezoid(err * torch.exp(-0.5 * tt**2), tt, dim=-1).mean() * 10
+        assert torch.equal(got, want)  # bit for bit the old formula

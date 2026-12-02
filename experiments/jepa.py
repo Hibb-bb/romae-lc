@@ -62,7 +62,12 @@ def sigreg(z: torch.Tensor, num_slices: int = 64, t_max: float = 3.0, n_t: int =
         z = z[torch.randperm(z.shape[0], device=z.device)[:max_n]]
     n, d = z.shape
     A = torch.randn(d, num_slices, device=z.device, dtype=z.dtype)
-    A = A / A.norm(dim=0, keepdim=True)
+    # A direction of length 0 would be 0 / 0 = NaN. With d = 1 this happens: a float32 normal draw is
+    # exactly 0 about once in 10 million, and a call draws num_slices of them (1024: about one call in
+    # 11,000). One NaN direction makes the loss NaN. It ended every run with jepa_proj = 1 (enc_lm*,
+    # enc_ln*). Such a direction is replaced by the unit vector along the diagonal; the others are unchanged.
+    norm = A.norm(dim=0, keepdim=True)
+    A = torch.where(norm > 0, A / norm.clamp_min(torch.finfo(A.dtype).tiny), torch.full_like(A, d ** -0.5))
     p = z @ A
     tt = torch.linspace(0, t_max, n_t, device=z.device, dtype=z.dtype)
     x = p[..., None] * tt
