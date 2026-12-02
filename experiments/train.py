@@ -239,6 +239,9 @@ def add_train_args(parser) -> None:
     g.add_argument("--persistent-workers", action="store_true")
     g.add_argument("--prefetch", type=int, default=2, help="batches per worker")
     g.add_argument("--pin-memory", action="store_true")
+    g.add_argument("--period-balance", type=float, default=0.0, metavar="CAP",
+                   help="draw the training stars so that every range of log period is seen about equally often; no star is drawn "
+                   "more than CAP times as often as the least drawn one (20 is a fair start). 0 = off: every star once per epoch")
     g.add_argument("--out", default="experiments/runs/mae")
     g.add_argument(
         "--no-resume", action="store_true", help="ignore an existing last.pt"
@@ -354,7 +357,12 @@ def build_loaders(args, data, cfg, spec):
         persistent=args.persistent_workers,
         prefetch=args.prefetch,
         pin_memory=args.pin_memory,
+        period_balance=args.period_balance,
     )
+    if loader.star_weights is not None:
+        w = loader.star_weights
+        print(f"period balance: cap {args.period_balance:g}, weights from {w.min():.3f} to {w.max():.3f} (mean 1); "
+              f"the most drawn 1 % of the stars get {np.sort(w)[-max(1, len(w) // 100):].sum() / w.sum():.1%} of the draws")  # fmt: skip
     train_kept = [train[i] for i in loader.dataset.indices]
     val_sub = subset(val, args.val_objects, args.seed)
     val_loader = frame_loader(val_sub, cfg, spec, args.batch_size, seed=args.seed)

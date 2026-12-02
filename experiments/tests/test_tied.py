@@ -656,3 +656,22 @@ def test_no_err_recipes_differ_only_in_err_input():
         new, old = read_recipe(f"experiments/recipes/{name}.toml"), read_recipe(f"experiments/recipes/{base}.toml")
         diff = {k for k in set(new) | set(old) if new.get(k) != old.get(k)}
         assert diff == {"err_input", "wandb_group"}, (name, diff)
+
+
+# ------------------------------------------------------------------ drawing the stars balanced by period (--period-balance)
+
+
+def test_period_weights():
+    import numpy as np
+    from experiments.windows import period_weights
+
+    rng = np.random.default_rng(0)
+    p = np.r_[10 ** rng.normal(-0.45, 0.1, 5000), 10 ** rng.uniform(1.5, 2.5, 20), np.nan, 0.0]  # many short, few long
+    w = period_weights(p, cap=20.0)
+    assert abs(w.mean() - 1) < 1e-9 and np.isfinite(w).all() and (w > 0).all()
+    assert w.max() / w.min() <= 20.0 + 1e-9  # the cap holds
+    assert w[5000:5020].min() > 5 * np.median(w[:5000])  # the rare long periods are drawn much more often
+    assert w[-1] == w[-2] == np.median(w[:5020]) or abs(w[-1] - w[-2]) < 1e-12  # no period: a middle weight
+    assert np.allclose(period_weights(p, cap=0.0), 1.0)  # off
+    flat = period_weights(10 ** rng.uniform(-1, 2, 30000), cap=20.0)
+    assert flat.max() / flat.min() < 1.3  # already even in log period: almost no change
