@@ -38,6 +38,7 @@ and ``main`` at the end ties them together.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -146,6 +147,8 @@ def add_train_args(parser) -> None:
     g.add_argument("--wd", type=float, default=0.05)
     g.add_argument("--warmup", type=float, default=0.02, help="fraction of steps")
     g.add_argument("--clip", type=float, default=1.0)
+    g.add_argument("--max-skip-streak", type=int, default=25,
+                   help="consecutive non-finite steps that stop the run (see train_step)")
     g.add_argument("--mask-ratio", type=float, default=0.5)
     g.add_argument("--forecast-tail", type=float, nargs=2, default=None, metavar=("LO", "HI"),
                    help="forecast mode of the masked JEPA: every training window also hides ALL its tokens in the last H days, "
@@ -456,6 +459,8 @@ class Run:
     epoch: int = 0
     elapsed: float = 0.0  # training seconds so far, over all job links
     last_metrics: dict | None = None
+    skipped: int = 0  # non-finite steps skipped over the whole run
+    skipped_streak: int = 0  # consecutive ones right now (a real divergence, not one bad draw)
     aux_stats: dict = field(default_factory=lambda: {"spectral": []})  # per-step extra terms since the last evaluation
 
     @property
@@ -537,7 +542,31 @@ def train_step(run: Run, batch) -> torch.Tensor:
             loss_t = window_loss(run, frames, periods_rows=periods_rows)
     run.opt.zero_grad(set_to_none=True)
     loss_t.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+    gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+    if math.isfinite(float(gnorm)):  # a non-finite one is printed and counted below, not averaged in
+        run.aux_stats.setdefault("grad_norm", []).append(float(gnorm))
+    # clip_grad_norm_ does not stop a non-finite gradient: its norm is then non-finite too and the
+    # clipping scales every weight to NaN, which no later step can undo. So drop such a step instead:
+    # one unlucky window draw costs one step, not the run. A real divergence keeps coming back, and
+    # --max-skip-streak consecutive skips stop the run.
+    if not (torch.isfinite(loss_t) and torch.isfinite(gnorm)):
+        run.opt.zero_grad(set_to_none=True)
+        run.skipped += 1
+        run.skipped_streak += 1
+        print(
+            f"step {run.step}: non-finite loss {float(loss_t):g} / grad norm {float(gnorm):g}"
+            f" on rows {batch['index'].tolist()[:8]}... - step skipped"
+            f" ({run.skipped} so far, {run.skipped_streak} in a row)",
+            flush=True,
+        )
+        if run.skipped_streak >= args.max_skip_streak:
+            raise SystemExit(
+                f"{run.skipped_streak} non-finite steps in a row at step {run.step}: this is a diverged"
+                f" run, not one bad draw. last.pt holds the last finite weights."
+            )
+        run.sched.step()
+        return loss_t
+    run.skipped_streak = 0
     run.opt.step()
     run.sched.step()
     if isinstance(model, TokenJEPA):
@@ -599,12 +628,14 @@ def train_loop(run: Run) -> None:
             loss_t = train_step(run, batch)
             timer.done_step()
             run.step += 1
-            total += loss_t.item()
-            n_acc += 1
+            l = loss_t.item()
+            if math.isfinite(l):  # a skipped step must not make the reported mean NaN too
+                total += l
+                n_acc += 1
             if run.step % args.log_every == 0:
                 now = time.time()
                 rate, t_last = (now - t_last) / args.log_every, now
-                log_train(run, total / n_acc, rate, timer)
+                log_train(run, total / max(n_acc, 1), rate, timer)
             if run.step % args.eval_every == 0 or run.step == args.steps:
                 loss = total / max(n_acc, 1)
                 total, n_acc = 0.0, 0
