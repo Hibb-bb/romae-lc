@@ -1,0 +1,15 @@
+# enc_ln2b: enc_ln2 with the training stars drawn balanced by period. Test B of the period plan.
+# Why: 74 % of the training stars are eclipsing binaries and 19 % RR Lyrae, in a narrow range of periods.
+# Delta Scuti stars, Cepheids and LPVs are 2 % together. On whole light curves the model finds their period
+# (Cepheids: always in the top 5) but ranks it wrong, and the classical tools win there.
+# How it differs from enc_ln2:
+# - period_balance = 20: every range of log period is drawn about equally often; no star more than 20 times
+#   as often as the least drawn one. The three rare classes are then seen about 4 times as often, RR Lyrae
+#   half as often (19 % -> 10 %). No class label is used, only the training period.
+# Judge on the VALIDATION stars, whole light curves, per class (period.breakdown): the rare classes pooled
+# must gain, eclipsing binaries and RR Lyrae must not lose more than 0.01.
+extends = "enc_ln2.toml"
+wandb_group = "period_recipe"
+
+[train]
+period_balance = 20.0

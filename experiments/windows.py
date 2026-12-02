@@ -178,18 +178,36 @@ def frame_loader(
     prefetch=2,
     pin_memory=False,
     period_balance: float = 0.0,
+    n_main: int | None = None,
+    extra_share: float = 0.0,
 ) -> DataLoader:
     """Per-time-step padded token batches of frame sequences; a ``train``
     loader shuffles, drops the last batch and redraws windows every epoch.
     ``loader.dataset.indices`` says which records survived the span filter.
 
     ``period_balance`` > 1 (training only): stars are drawn with :func:`period_weights` and that cap, with
-    replacement, as many per epoch as there are stars. ``loader.star_weights`` holds the weights."""
+    replacement. ``loader.star_weights`` holds the weights.
+
+    ``n_main`` and ``extra_share`` (training only): the first ``n_main`` records are the main set and the
+    rest an extra set (synthetic stars). The extra stars get the share ``extra_share`` of the draws, each
+    of them equally often. ``period_balance`` then only shapes the draws inside the main set. An epoch
+    has as many draws as the main set has stars, so its length does not change."""
     ds = FrameDataset(records, cfg, seed=seed, epoch_seed=train)
     sampler, weights = None, None
-    if train and period_balance > 1:
-        weights = period_weights([records[i].period for i in ds.indices], period_balance)
-        sampler = torch.utils.data.WeightedRandomSampler(torch.as_tensor(weights, dtype=torch.double), len(ds), replacement=True)
+    idx = np.asarray(ds.indices)
+    main = idx < (len(records) if n_main is None else n_main)
+    mixed = train and extra_share > 0 and (~main).any()
+    if train and (period_balance > 1 or mixed):
+        weights = np.ones(len(idx))
+        if period_balance > 1:
+            weights[main] = period_weights([records[i].period for i in idx[main]], period_balance)
+        if mixed:
+            if not 0 < extra_share < 1:
+                raise ValueError(f"extra_share must be between 0 and 1, got {extra_share}")
+            weights[main] *= (1 - extra_share) / weights[main].sum()
+            weights[~main] *= extra_share / weights[~main].sum()
+            weights /= weights.mean()
+        sampler = torch.utils.data.WeightedRandomSampler(torch.as_tensor(weights, dtype=torch.double), int(main.sum()), replacement=True)
     kw = dict(
         persistent_workers=persistent and workers > 0,
         prefetch_factor=prefetch if workers > 0 else None,

@@ -675,3 +675,32 @@ def test_period_weights():
     assert np.allclose(period_weights(p, cap=0.0), 1.0)  # off
     flat = period_weights(10 ** rng.uniform(-1, 2, 30000), cap=20.0)
     assert flat.max() / flat.min() < 1.3  # already even in log period: almost no change
+
+
+def test_loader_extra_share_and_balance():
+    import numpy as np
+    from experiments.windows import TokenSpec, frame_loader
+    from src import FrameConfig, Record
+
+    rng = np.random.default_rng(0)
+
+    def rec(period):
+        n = 60
+        return Record(np.sort(rng.uniform(0, 400, n)).astype(np.float32), rng.normal(size=n).astype(np.float32),
+                      np.full(n, 0.1, np.float32), rng.integers(0, 2, n), 0, period)  # fmt: skip
+
+    main = [rec(0.3) for _ in range(90)] + [rec(50.0) for _ in range(10)]
+    extra = [rec(float(p)) for p in 10 ** rng.uniform(-1, 2, 40)]
+    cfg = FrameConfig(n_frames=1, window=250.0, advance=(1.0, 1.0), min_tokens=4, max_tokens=64, with_err=True)
+    spec = TokenSpec(dict(band_wavelengths={0: 4800.0, 1: 6400.0}, time_scale=1.0), (-2.3, 0.5))
+    plain = frame_loader(main, cfg, spec, 16, train=True)
+    assert plain.star_weights is None and plain.sampler.__class__.__name__ == "RandomSampler"  # off: as before
+    ld = frame_loader(main + extra, cfg, spec, 16, train=True, period_balance=20.0, n_main=len(main), extra_share=0.25)
+    w, idx = ld.star_weights, np.asarray(ld.dataset.indices)
+    assert abs(w[idx >= len(main)].sum() / w.sum() - 0.25) < 1e-9  # the extra set gets its share
+    assert np.allclose(w[idx >= len(main)], w[idx >= len(main)][0])  # each extra star equally often
+    wm = w[idx < len(main)]
+    assert wm[-1] > 5 * wm[0]  # inside the main set the rare long period is drawn more often
+    assert ld.sampler.num_samples == len(main)  # an epoch keeps its length
+    seen = np.concatenate([b["index"].numpy() for b in ld])
+    assert (seen >= len(main)).mean() > 0.1 and seen.max() < len(main) + len(extra)

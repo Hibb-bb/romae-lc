@@ -1,0 +1,16 @@
+# enc_ln2d: enc_ln2 with synthetic stars mixed into the training. Test D of the period plan.
+# The synthetic stars have the observation times and the errors of real TRAIN stars and a made-up
+# brightness with an exact period, log-uniform from 0.03 to 500 days, in 13 wave shapes
+# (experiments.make_synthetic). Make the set first, on the machine that trains:
+#   python -m experiments.make_synthetic --source $PC_MATCHES/ZTFxPC --out $SYN/SYN-ZTF-train-v0 \
+#       --splits train --per-shape 1000 --p-min 0.03 --p-max 500 \
+#       --shapes sine harmonics sawtooth triangle square pulse transit eclipse contact double modulated quasi trend
+# and give its path on the command line: train.sh enc_ln2d --extra-data $SYN/SYN-ZTF-train-v0
+# How it differs from enc_ln2:
+# - extra_share = 0.25: a quarter of the training draws are synthetic stars. An epoch keeps its length.
+# Validation, the probes and every test use real stars only.
+extends = "enc_ln2.toml"
+wandb_group = "period_recipe"
+
+[train]
+extra_share = 0.25
