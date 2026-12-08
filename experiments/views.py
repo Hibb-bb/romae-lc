@@ -34,7 +34,8 @@ def make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_dro
 
     - Global views: the whole window, each real token kept with probability ``keep_glob`` (None: ``keep``).
     - Local views: a stretch of ``local_span`` days around a random real token, thinned so the view holds about
-      ``keep`` of the window's tokens (kept share of the stretch between 0.3 and 0.9).
+      ``keep`` of the window's tokens (kept share of the stretch between 0.3 and 0.9). ``window`` is the base
+      window in days: a row whose points reach further (``--windows``) gets a stretch longer by that factor.
     - Thin views: the whole window, each real token kept with probability ``keep_thin``.
 
     Every view drops one band at random with probability ``band_drop``. A view with fewer than ``min_tokens``
@@ -56,6 +57,9 @@ def make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_dro
             dist = torch.rand(b, n, device=dev)  # a sparse global or thin view tops up with random tokens, not a clump
         else:
             L = local_span[0] + (local_span[1] - local_span[0]) * torch.rand(b, 1, device=dev)
+            if window:  # a row longer than the base window (--windows) gets a stretch longer by the same factor
+                extent = torch.where(real, t_days, torch.zeros_like(t_days)).max(1, keepdim=True).values
+                L = L * (extent / float(window)).clamp(min=1.0)
             s = anchor - L * torch.rand(b, 1, device=dev)
             span = real & (t_days >= s) & (t_days < s + L)
             p_keep = (keep * n_real / span.sum(1).clamp(min=1)).clamp(0.3, 0.9)

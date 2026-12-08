@@ -11,6 +11,10 @@ For the rows of one N label it prints, per method, the share of stars whose firs
   S/N          amplitude / median reported error
   points       the number of points of the row
 
+and by class: the hit rates per class, the rank correlation of S/N with a right first candidate (all stars
+and per class), and the hit rates in the low, middle and high third of S/N inside every class with at
+least 90 stars.
+
 The bins hold equal numbers of stars. It also prints where the first candidate lands (the true period,
 half, double, another ratio, a one-day alias, nothing), which is the histogram of found / true period in
 words. No new periodograms are run: only the candidates files and the points file are read.
@@ -54,11 +58,31 @@ def bin_edges(x: np.ndarray, n_bins: int) -> np.ndarray:
     return np.unique(np.quantile(x, np.linspace(0, 1, n_bins + 1)))
 
 
+def ranks(x: np.ndarray) -> np.ndarray:
+    """Ranks from 1, ties get their mean rank."""
+    order = np.argsort(x, kind="stable")
+    r = np.empty(len(x), dtype=np.float64)
+    r[order] = np.arange(1, len(x) + 1)
+    _, inv, counts = np.unique(x, return_inverse=True, return_counts=True)
+    sums = np.zeros(len(counts))
+    np.add.at(sums, inv, r)
+    return (sums / counts)[inv]
+
+
+def spearman(x: np.ndarray, hit: np.ndarray) -> float:
+    """Rank correlation of a property with being right (1 or 0). NaN with fewer than 10 stars or no spread."""
+    ok = np.isfinite(x)
+    x, hit = x[ok], hit[ok].astype(np.float64)
+    if len(x) < 10 or hit.min() == hit.max() or x.min() == x.max():
+        return float("nan")
+    return float(np.corrcoef(ranks(x), ranks(hit))[0, 1])
+
+
 def label(lo: float, hi: float) -> str:
     return f"{lo:.3g}-{hi:.3g}"
 
 
-def breakdown(table: dict, props: dict, n_obs: str, tol: float, n_bins: int, methods=None) -> dict:
+def breakdown(table: dict, props: dict, n_obs: str, tol: float, n_bins: int, methods=None, min_class: int = 30) -> dict:
     """``{property: [{"bin", "n", method: (strict, ratio), ...}]}`` and the relations of the first candidate."""
     method = np.asarray(table["method"], dtype=object)
     lab = np.asarray(table["n_obs"], dtype=object)
@@ -90,6 +114,32 @@ def breakdown(table: dict, props: dict, n_obs: str, tol: float, n_bins: int, met
         out["relations"].append({"method": m, "true": rel.get("P", 0) / n, "half": rel.get("P/2", 0) / n, "double": rel.get("2P", 0) / n,
                                  "other ratio": other / n, "one-day alias": rel.get("day", 0) / n,
                                  "nothing": (rel.get("none", 0) + rel.get("missing", 0)) / n})  # fmt: skip
+    # per class: the hit rates, and the rank correlation of S/N with a right first candidate
+    cls = np.asarray(table["superclass_str"], dtype=object)
+    snr = np.array([props.get(g, {}).get("S/N", np.nan) for g in gid], dtype=np.float64)
+    out["classes"], out["snr_corr"], out["snr_by_class"] = [], [], {}
+    order = [c for c, _ in sorted(((c, int((use & (cls == c)).sum())) for c in set(cls[use])), key=lambda cn: -cn[1])]
+    for c in ["all"] + order:
+        inc = use if c == "all" else use & (cls == c)
+        row = {"class": c, "n": int(len(set(gid[inc])))}
+        cor = {"class": c, "n": row["n"], "median S/N": float(np.nanmedian(snr[inc])) if inc.any() else float("nan")}
+        for m in names:
+            k = inc & (method == m)
+            row[m] = (float(strict[k].mean()), float(ratio[k].mean())) if k.any() else (float("nan"), float("nan"))
+            cor[m] = spearman(snr[k], strict[k])
+        if c != "all":
+            out["classes"].append(row)
+        out["snr_corr"].append(cor)
+        if c != "all" and row["n"] >= 3 * min_class:  # low, middle and high S/N inside the class
+            edges, rows = bin_edges(snr[inc], 3), []
+            for lo, hi in zip(edges[:-1], edges[1:]):
+                inb = inc & (snr >= lo) & ((snr < hi) if hi < edges[-1] else (snr <= hi))
+                r3 = {"bin": label(lo, hi), "n": int(len(set(gid[inb])))}
+                for m in names:
+                    k = inb & (method == m)
+                    r3[m] = (float(strict[k].mean()), float(ratio[k].mean())) if k.any() else (float("nan"), float("nan"))
+                rows.append(r3)
+            out["snr_by_class"][c] = rows
     out["methods"] = names
     return out
 
@@ -102,6 +152,20 @@ def show(res: dict, tol: float, n_obs: str) -> None:
         print(f"{'bin':16s}{'stars':>7s}" + "".join(f"{m:>{width}s}" for m in names))
         for r in rows:
             print(f"{r['bin']:16s}{r['n']:7d}" + "".join(f"{f'{r[m][0]:.2f}/{r[m][1]:.2f}':>{width}s}" for m in names))
+    cell = lambda v: f"{v[0]:.2f}/{v[1]:.2f}"  # noqa: E731
+    print(f"\nFirst candidate by class (N = {n_obs}, tolerance {tol:.1%}): strict / with ratios")
+    print(f"{'class':16s}{'stars':>7s}" + "".join(f"{m:>{width}s}" for m in names))
+    for r in res["classes"]:
+        print(f"{r['class']:16s}{r['n']:7d}" + "".join(f"{cell(r[m]):>{width}s}" for m in names))
+    print(f"\nRank correlation of S/N with a right first candidate (strict; + = brighter signal, more often right)")
+    print(f"{'class':10s}{'stars':>7s}{'med S/N':>9s}" + "".join(f"{m:>{width}s}" for m in names))
+    for r in res["snr_corr"]:
+        print(f"{r['class']:10s}{r['n']:7d}{r['median S/N']:9.1f}" + "".join(f"{r[m]:>{width}.2f}" for m in names))
+    for c, rows in res["snr_by_class"].items():
+        print(f"\n{c}: first candidate against S/N (low, middle, high third): strict / with ratios")
+        print(f"{'bin':16s}{'stars':>7s}" + "".join(f"{m:>{width}s}" for m in names))
+        for r in rows:
+            print(f"{r['bin']:16s}{r['n']:7d}" + "".join(f"{cell(r[m]):>{width}s}" for m in names))
     print(f"\nWhere the first candidate lands (N = {n_obs}, tolerance {tol:.1%}; shares of the stars)")
     print(metrics.format_table(res["relations"]))
 

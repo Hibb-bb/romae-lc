@@ -1,0 +1,14 @@
+# enc_ln2k: enc_ln2 with the training stars drawn balanced by class.
+# 74 % of the ZTF training stars are eclipsing binaries and 19 % RR Lyrae; Cepheids, delta Scuti and
+# long-period variables are about 2 % together. On those rare classes the classical tools beat the model.
+# How it differs from enc_ln2:
+# - class_balance = 20: stars are drawn so that every class is seen about equally often. No star is drawn
+#   more than 20 times as often as an eclipsing binary. An epoch keeps its length (42,871 draws).
+# The class labels only choose which stars are drawn. The model never gets a label. But the run is no
+# longer label-free in the strict sense, and the paper must say so if this run is used.
+# The partner by period, which needs no labels, is enc_ln2b (on the base enc_ln3).
+extends = "enc_ln2.toml"
+wandb_group = "period_recipe"
+
+[train]
+class_balance = 20.0

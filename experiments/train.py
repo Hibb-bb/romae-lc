@@ -41,7 +41,7 @@ import argparse
 import math
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
@@ -122,7 +122,9 @@ REMOVED_OPTIONS = dict(
 VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_thin=0, view_keep_thin=0.12, star_pool="mean")
 #: The same for the tied target (``--target-tied``): a checkpoint without the flag resumes with it off.
 #: ``--target-input``: a checkpoint from before the flag resumes with "values" (the whole value row).
-TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False)
+TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch")
+#: The same for how the training stars are drawn: a checkpoint from before these flags resumes with them off.
+DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None, class_balance=0.0)
 
 
 def check_resumable(ckpt: dict) -> None:
@@ -234,6 +236,12 @@ def add_train_args(parser) -> None:
                         "mag: only the magnitude, so the error (almost the same for every point of a star) cannot be in the target")
     g.add_argument("--target-norm", action="store_true",
                    help="--target-tied: standardise the targets (mean 0, std 1) with the statistics of the batch, so the prediction loss cannot shrink them to one point")
+    g.add_argument("--sig-group", choices=["batch", "window"], default="batch",
+                   help="--target-tied: what SIGReg compares. batch: the targets of all points of the batch, pooled. "
+                        "window: the targets inside one window (one star), each window by itself")
+    g.add_argument("--target-err", choices=["log", "zero"], default="log",
+                   help="--jepa-no-ema with encoder targets: zero = the targets come from one more encoder pass over the global views "
+                        "without the error. The views that predict keep the error")
     g.add_argument("--jepa-init", default=None, help="warm start the JEPA encoder (and the target copy) from this masked-autoencoder mae.pt")
     g.add_argument("--eval-every", type=int, default=2500)
     g.add_argument("--ckpt-every", type=int, default=1000)
@@ -242,6 +250,17 @@ def add_train_args(parser) -> None:
     g.add_argument("--persistent-workers", action="store_true")
     g.add_argument("--prefetch", type=int, default=2, help="batches per worker")
     g.add_argument("--pin-memory", action="store_true")
+    g.add_argument("--extra-data", default=None, metavar="PATH",
+                   help="a second training set in the PC_matches format (its train split), for example synthetic stars with exact "
+                   "periods (experiments.make_synthetic). Only training draws from it; validation and the probes do not")
+    g.add_argument("--extra-share", type=float, default=0.25, help="--extra-data: the share of the training draws that come from it")
+    g.add_argument("--period-balance", type=float, default=0.0, metavar="CAP",
+                   help="draw the training stars so that every range of log period is seen about equally often; no star is drawn "
+                   "more than CAP times as often as the least drawn one (20 is a fair start). 0 = off: every star once per epoch")
+    g.add_argument("--class-balance", type=float, default=0.0, metavar="CAP",
+                   help="draw the training stars so that every class (superclass) is seen about equally often; no star is drawn more "
+                   "than CAP times as often as the least drawn one. 0 = off. The labels only choose the draws; the model never gets one. "
+                   "Not together with --period-balance")
     g.add_argument("--out", default="experiments/runs/mae")
     g.add_argument(
         "--no-resume", action="store_true", help="ignore an existing last.pt"
@@ -291,6 +310,12 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
         parser.error("--target-input mag needs --target-tied")
     if args.target_norm and not args.target_tied:
         parser.error("--target-norm needs --target-tied")
+    if args.class_balance > 1 and args.period_balance > 1:
+        parser.error("--class-balance and --period-balance cannot both be on")
+    if args.sig_group != "batch" and not args.target_tied:
+        parser.error("--sig-group window needs --target-tied")
+    if args.target_err != "log" and (args.target_tied or not (args.jepa and args.jepa_no_ema)):
+        parser.error("--target-err zero needs --jepa --jepa-no-ema and not --target-tied")
     if args.views_predict == "local" and args.views[1] < 1:
         parser.error("--views-predict local needs at least one local view (--views)")
     resolve_model_args(args)
@@ -309,7 +334,7 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
         args.recipe = ckpt["args"].get("recipe")  # the recipe of the run is the one it started with
         if "star_weight" not in ckpt["args"]:  # a run from before the star-level term: it stays off
             args.star_weight = 0.0
-        for k, v in {**VIEW_OPTION_DEFAULTS, **TARGET_OPTION_DEFAULTS}.items():  # a run from before these options: they stay off
+        for k, v in {**VIEW_OPTION_DEFAULTS, **TARGET_OPTION_DEFAULTS, **DRAW_OPTION_DEFAULTS}.items():  # a run from before these options: they stay off
             if k not in ckpt["args"]:
                 setattr(args, k, v)
         if "surveys" not in ckpt["args"]:  # a run from before --surveys, or one that did not set it: every band
@@ -341,13 +366,28 @@ def build_tokens(args, ckpt, data, out: Path) -> tuple[Ladder, TokenSpec]:
     return ladder, spec
 
 
-def build_loaders(args, data, cfg, spec):
+def load_extra(args) -> list:
+    """The train split of ``--extra-data`` (a set in the PC_matches format, for example synthetic stars),
+    standardised like the main set. Only the train loader uses it."""
+    if not args.extra_data:
+        return []
+    extra_args = argparse.Namespace(**{**vars(args), "data": args.extra_data, "classes": None, "max_rows": None})
+    recs = load_data(extra_args, ("train",))["train"]
+    print(f"extra training set {args.extra_data}: {len(recs)} records, {args.extra_share:.0%} of the draws")
+    return recs
+
+
+def build_loaders(args, data, cfg, spec, extra=()):
     """``(train loader, validation loader, train records kept, validation records kept)``. The train loader
     draws new windows of the TRAIN records every epoch. The validation loader holds one fixed window sequence
-    of ``--val-objects`` VALIDATION records. "Kept" records are long enough to host a sequence."""
+    of ``--val-objects`` VALIDATION records. "Kept" records are long enough to host a sequence.
+
+    ``extra``: records of ``--extra-data``. They are put after the train records in the train loader only
+    (``loader.dataset.records``); "train records kept" are still only real train records."""
     train, val = data["train"], data["validation"]
+    n_main = len(train)
     loader = frame_loader(
-        train,
+        list(train) + list(extra),
         cfg,
         spec,
         args.batch_size,
@@ -357,10 +397,24 @@ def build_loaders(args, data, cfg, spec):
         persistent=args.persistent_workers,
         prefetch=args.prefetch,
         pin_memory=args.pin_memory,
+        period_balance=args.period_balance,
+        class_balance=args.class_balance,
+        n_main=n_main,
+        extra_share=args.extra_share if extra else 0.0,
     )
-    train_kept = [train[i] for i in loader.dataset.indices]
+    if loader.star_weights is not None:
+        w = loader.star_weights
+        is_extra = np.asarray(loader.dataset.indices) >= n_main
+        if args.class_balance > 1:  # the share of the draws per class, before and after
+            lab = np.asarray([str(loader.dataset.records[i].meta.get("superclass_str", "?")) for i in loader.dataset.indices], dtype=object)
+            parts = [f"{c} {(lab == c).mean():.1%} -> {w[lab == c].sum() / w.sum():.1%}" for c in sorted(set(lab), key=lambda c: -(lab == c).sum())]
+            print(f"class balance cap {args.class_balance:g}: share of the stars -> share of the draws: " + ", ".join(parts))
+        print(f"weighted draws (period balance cap {args.period_balance:g}, {int(is_extra.sum())} extra stars with "
+              f"{w[is_extra].sum() / w.sum():.1%} of the draws): weights from {w.min():.3f} to {w.max():.3f} (mean 1); "
+              f"the most drawn 1 % of the stars get {np.sort(w)[-max(1, len(w) // 100):].sum() / w.sum():.1%} of the draws")  # fmt: skip
+    train_kept = [train[i] for i in loader.dataset.indices if i < n_main]
     val_sub = subset(val, args.val_objects, args.seed)
-    val_loader = frame_loader(val_sub, cfg, spec, args.batch_size, seed=args.seed)
+    val_loader = frame_loader(val_sub, replace(cfg, windows=None), spec, args.batch_size, seed=args.seed)  # validation: the base window
     val_kept = [val_sub[i] for i in val_loader.dataset.indices]
     return loader, val_loader, train_kept, val_kept
 
@@ -395,6 +449,8 @@ def build_model(args, ckpt, spec: TokenSpec, ladder: Ladder, fail: Callable) -> 
             **(dict(target_tied=True) if args.target_tied else {}),
             **(dict(target_input=args.target_input) if args.target_input != "values" else {}),
             **(dict(target_norm=True) if args.target_norm else {}),
+            **(dict(target_err=args.target_err) if args.target_err != "log" else {}),
+            **(dict(sig_group=args.sig_group) if args.sig_group != "batch" else {}),
         )  # fmt: skip
         if args.jepa_no_ema and (args.jepa_proj <= 0 or args.jepa_recon_weight > 0 or args.forecast_tail is not None):
             fail("--jepa-no-ema needs --jepa-proj > 0 and no reconstruction or forecast tail")
@@ -828,7 +884,8 @@ def main(argv=None):
         f"{days[-1]:.4g} d, {ladder.per_head} per head, {ladder.layers} layer "
         f"ladder(s) x {ladder.heads} head ladder(s), deal {ladder.deal}"
     )
-    loader, val_loader, train_kept, val_kept = build_loaders(args, data, cfg, spec)
+    extra = load_extra(args)
+    loader, val_loader, train_kept, val_kept = build_loaders(args, data, cfg, spec, extra)
     print(
         f"{len(train_kept)} train / {len(val_kept)} val sequences, "
         f"{len(loader)} steps per epoch of {cfg.n_frames} windows each, {cfg}, {dev}"
@@ -870,7 +927,7 @@ def main(argv=None):
         model=model, encoder=FrameEncoder(PooledEncoder(model)), loader=loader, val_loader=val_loader, val_kept=val_kept,
         probe_tr=subset(train_kept, args.probe_train, args.seed), probe_va=subset(val_kept, args.probe_val, args.seed),
         # the spectral aux loss needs the catalogue period of every training row (a training target only)
-        train_periods=torch.tensor([float(r.period or float("nan")) for r in train], dtype=torch.float64),
+        train_periods=torch.tensor([float(r.period or float("nan")) for r in list(train) + list(extra)], dtype=torch.float64),
         opt=opt, sched=sched, tracker=tracker, log=JsonlLog(out / "log.jsonl"),
         amp=torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"),
     )  # fmt: skip

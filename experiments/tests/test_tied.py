@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -404,7 +405,8 @@ def test_option_off_gives_the_numbers_of_the_old_code(toy, lts1_run):
                 (a, sa), (b, sb) = (outs[0], outs[1]), (outs[2], outs[3])
                 assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and torch.equal(sa, sb)  # bit for bit, the same random draws
                 assert (a[2] is None and b[2] is None) or torch.equal(a[2], b[2])
-                assert a[3] == b[3] and list(a[3]) == list(b[3]) and "tied_std" not in b[3]
+                new = {k: v for k, v in b[3].items() if k != "target_within"}  # a number that was added later, for the log only
+                assert a[3] == new and list(a[3]) == list(new) and "tied_std" not in b[3] and 0.0 <= b[3]["target_within"] <= 1.0
                 if run is not None:
                     assert torch.equal(a[4]["inv"], b[4]["inv"]) and torch.equal(a[4]["sig"], b[4]["sig"]) and a[4]["stats"] == b[4]["stats"]
                 else:
@@ -426,7 +428,7 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False)
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch")
 
 
 def test_target_tied_needs_no_ema(capsys):
@@ -656,3 +658,291 @@ def test_no_err_recipes_differ_only_in_err_input():
         new, old = read_recipe(f"experiments/recipes/{name}.toml"), read_recipe(f"experiments/recipes/{base}.toml")
         diff = {k for k in set(new) | set(old) if new.get(k) != old.get(k)}
         assert diff == {"err_input", "wandb_group"}, (name, diff)
+
+
+# ------------------------------------------------------------------ drawing the stars balanced by period (--period-balance)
+
+
+def test_period_weights():
+    import numpy as np
+    from experiments.windows import period_weights
+
+    rng = np.random.default_rng(0)
+    p = np.r_[10 ** rng.normal(-0.45, 0.1, 5000), 10 ** rng.uniform(1.5, 2.5, 20), np.nan, 0.0]  # many short, few long
+    w = period_weights(p, cap=20.0)
+    assert abs(w.mean() - 1) < 1e-9 and np.isfinite(w).all() and (w > 0).all()
+    assert w.max() / w.min() <= 20.0 + 1e-9  # the cap holds
+    assert w[5000:5020].min() > 5 * np.median(w[:5000])  # the rare long periods are drawn much more often
+    assert w[-1] == w[-2] == np.median(w[:5020]) or abs(w[-1] - w[-2]) < 1e-12  # no period: a middle weight
+    assert np.allclose(period_weights(p, cap=0.0), 1.0)  # off
+    flat = period_weights(10 ** rng.uniform(-1, 2, 30000), cap=20.0)
+    assert flat.max() / flat.min() < 1.3  # already even in log period: almost no change
+
+
+def test_loader_extra_share_and_balance():
+    import numpy as np
+    from experiments.windows import TokenSpec, frame_loader
+    from src import FrameConfig, Record
+
+    rng = np.random.default_rng(0)
+
+    def rec(period):
+        n = 60
+        return Record(np.sort(rng.uniform(0, 400, n)).astype(np.float32), rng.normal(size=n).astype(np.float32),
+                      np.full(n, 0.1, np.float32), rng.integers(0, 2, n), 0, period)  # fmt: skip
+
+    main = [rec(0.3) for _ in range(90)] + [rec(50.0) for _ in range(10)]
+    extra = [rec(float(p)) for p in 10 ** rng.uniform(-1, 2, 40)]
+    cfg = FrameConfig(n_frames=1, window=250.0, advance=(1.0, 1.0), min_tokens=4, max_tokens=64, with_err=True)
+    spec = TokenSpec(dict(band_wavelengths={0: 4800.0, 1: 6400.0}, time_scale=1.0), (-2.3, 0.5))
+    plain = frame_loader(main, cfg, spec, 16, train=True)
+    assert plain.star_weights is None and plain.sampler.__class__.__name__ == "RandomSampler"  # off: as before
+    ld = frame_loader(main + extra, cfg, spec, 16, train=True, period_balance=20.0, n_main=len(main), extra_share=0.25)
+    w, idx = ld.star_weights, np.asarray(ld.dataset.indices)
+    assert abs(w[idx >= len(main)].sum() / w.sum() - 0.25) < 1e-9  # the extra set gets its share
+    assert np.allclose(w[idx >= len(main)], w[idx >= len(main)][0])  # each extra star equally often
+    wm = w[idx < len(main)]
+    assert wm[-1] > 5 * wm[0]  # inside the main set the rare long period is drawn more often
+    assert ld.sampler.num_samples == len(main)  # an epoch keeps its length
+    seen = np.concatenate([b["index"].numpy() for b in ld])
+    assert (seen >= len(main)).mean() > 0.1 and seen.max() < len(main) + len(extra)
+
+
+# ------------------------------------------------------------------ mixed window lengths (--windows)
+
+
+def _long_record(rng, span=2100.0, n=900):
+    import numpy as np
+    from src import Record
+
+    return Record(np.sort(rng.uniform(0, span, n)).astype(np.float32), rng.normal(size=n).astype(np.float32),
+                  np.full(n, 0.1, np.float32), rng.integers(0, 2, n), 0, 1.0)  # fmt: skip
+
+
+def test_windows_in_sample_frames():
+    import numpy as np
+    from src import FrameConfig
+    from src.frames import sample_frames
+
+    rng = np.random.default_rng(0)
+    rec = _long_record(rng)
+    base = FrameConfig(n_frames=1, window=250.0, advance=(1.0, 1.0), min_tokens=8, max_tokens=64, with_err=True)
+    a, _ = sample_frames(rec, base, np.random.default_rng(5))
+    b, _ = sample_frames(rec, FrameConfig(**{**base.__dict__, "windows": None}), np.random.default_rng(5))
+    assert all(np.array_equal(x, y) for x, y in zip(a[0], b[0]))  # off: the same draw as before
+    mixed = FrameConfig(**{**base.__dict__, "windows": (250.0, 500.0, 1000.0, 2000.0)})
+    seen = set()
+    for i in range(60):
+        f, _ = sample_frames(rec, mixed, np.random.default_rng(i))
+        w = sample_frames.last_window
+        seen.add(w)
+        assert f[0][0].max() < w and len(f[0][0]) <= 64  # times from the window start, inside it; the cap holds
+    assert seen == {250.0, 500.0, 1000.0, 2000.0}
+    short = _long_record(rng, span=600.0, n=300)
+    lengths = set()
+    for i in range(40):
+        sample_frames(short, mixed, np.random.default_rng(i))
+        lengths.add(sample_frames.last_window)
+    assert lengths == {250.0, 500.0}  # only the lengths that fit in the star's time span
+
+
+def test_local_views_scale_with_the_row():
+    from experiments.views import make_views
+
+    torch.manual_seed(0)
+    b, n = 64, 200
+    pad = torch.zeros(b, n, dtype=torch.bool)
+    positions = torch.zeros(b, 2, n)
+    spans = []
+    for extent in (240.0, 1900.0):
+        t = torch.sort(torch.rand(b, n) * extent, 1).values
+        torch.manual_seed(1)
+        keep = make_views(t, positions, pad, 0, 4, 0.5, (60.0, 200.0), 0.0, 250.0)
+        width = torch.stack([(torch.where(k, t, t.new_full(t.shape, -1e9)).max(1).values - torch.where(k, t, t.new_full(t.shape, 1e9)).min(1).values) for k in keep])
+        spans.append(float(width.median()))
+    assert spans[0] < 200.0  # a base window: a stretch of 60 to 200 days, as before
+    assert spans[1] > 3 * spans[0]  # a long row: longer by about the same factor
+
+
+def test_frames_dict_keeps_old_layout():
+    from experiments.checkpoint import frames_dict
+    from src import FrameConfig
+
+    base = FrameConfig(n_frames=1, window=250.0, advance=(1.0, 1.0), min_tokens=8, max_tokens=64, with_err=True)
+    assert "windows" not in frames_dict(base)
+    d = frames_dict(FrameConfig(**{**base.__dict__, "windows": (250.0, 500.0)}))
+    assert FrameConfig(**d).windows == (250.0, 500.0)
+
+
+def test_whole_curve_frames_at_several_lengths():
+    import numpy as np
+    from experiments.eval.period_whole import star_frames
+    from src import PC_BANDS, FrameConfig
+
+    rng = np.random.default_rng(0)
+    n = 800
+    mjd = np.sort(rng.uniform(58000, 59200, n))
+    row = dict(mjd=mjd.tolist(), mag=rng.normal(15, 0.2, n).tolist(), mag_err=np.full(n, 0.02).tolist(),
+               band=[PC_BANDS[0]] * n, window_start=float(mjd[0]), period_true=1.0)  # fmt: skip
+    cfg = FrameConfig(n_frames=1, window=250.0, advance=(1.0, 1.0), min_tokens=16, max_tokens=256, with_err=True)
+    one = star_frames(row, cfg, 0.25, 0, 0)
+    more = star_frames(row, cfg, 0.25, 0, 0, windows=(250.0, 500.0, 1000.0, 2000.0))
+    assert len(more) > len(one)  # 500 and 1000 days fit in 1200 days, 2000 does not
+    assert max(float(f[0].max()) for f in one) < 250.0 and max(float(f[0].max()) for f in more) > 500.0
+    assert max(float(f[0].max()) for f in more) < 1000.0 and all(len(f[0]) <= 256 for f in more)
+
+
+# ------------------------------------------------------------------ SIGReg with a direction of length 0
+
+
+def test_sigreg_survives_a_zero_direction(monkeypatch):
+    from experiments import jepa
+
+    z = torch.randn(300, 1)
+    real = torch.randn
+
+    def randn_with_zero(*shape, **kw):
+        a = real(*shape, **kw)
+        if len(shape) == 2 and shape[0] == 1:  # the directions of a 1-wide space
+            a[0, 3] = 0.0
+        return a
+
+    torch.manual_seed(0)
+    before = jepa.sigreg(z, num_slices=64)
+    monkeypatch.setattr(torch, "randn", randn_with_zero)
+    torch.manual_seed(0)
+    z.requires_grad_(True)
+    after = jepa.sigreg(z, num_slices=64)
+    after.backward()
+    assert torch.isfinite(after) and torch.isfinite(z.grad).all()  # it was NaN before the fix
+    assert abs(float(after) - float(before)) < 0.05 * float(before) + 1e-6  # one direction of 64 changed
+
+
+def test_sigreg_unchanged_for_normal_directions():
+    from experiments import jepa
+
+    for d in (1, 2, 16):
+        z = torch.randn(200, d)
+        torch.manual_seed(1)
+        got = jepa.sigreg(z, num_slices=64)
+        torch.manual_seed(1)
+        A = torch.randn(d, 64)
+        A = A / A.norm(dim=0, keepdim=True)
+        tt = torch.linspace(0, 3.0, 17)
+        x = (z @ A)[..., None] * tt
+        err = (x.cos().mean(0) - torch.exp(-0.5 * tt**2)) ** 2 + x.sin().mean(0) ** 2
+        want = torch.trapezoid(err * torch.exp(-0.5 * tt**2), tt, dim=-1).mean() * 10
+        assert torch.equal(got, want)  # bit for bit the old formula
+
+
+# ------------------------------------------------------------------ SIGReg inside every window (enc_ln3)
+
+
+def test_sigreg_windows_is_sigreg_of_each_window():
+    from experiments import jepa
+
+    torch.manual_seed(0)
+    z = torch.randn(3, 50, 1) * torch.tensor([1.0, 0.3, 2.0])[:, None, None] + torch.tensor([0.0, 1.5, -0.5])[:, None, None]
+    pad = torch.zeros(3, 50, dtype=torch.bool)
+    pad[1, 30:] = True
+    got = jepa.sigreg_windows(z, pad, num_slices=64)
+    want = torch.stack([jepa.sigreg(z[i][~pad[i]], num_slices=64) for i in range(3)]).mean()
+    assert torch.allclose(got, want, atol=1e-6)  # with d = 1 every direction gives the same value
+    z2 = torch.randn(3, 50, 4)
+    torch.manual_seed(1)
+    got2 = jepa.sigreg_windows(z2, pad, num_slices=64)
+    want2 = []
+    for i in range(3):
+        torch.manual_seed(1)
+        want2.append(jepa.sigreg(z2[i][~pad[i]], num_slices=64))
+    assert torch.allclose(got2, torch.stack(want2).mean(), atol=1e-6)
+    pad[2, 5:] = True  # a window with 5 points is left out
+    assert torch.allclose(jepa.sigreg_windows(z, pad), torch.stack([jepa.sigreg(z[i][~pad[i]]) for i in range(2)]).mean(), atol=1e-6)
+
+
+def test_sigreg_windows_sees_one_code_per_window_and_the_pooled_form_does_not():
+    from experiments import jepa
+
+    torch.manual_seed(0)
+    b, n = 400, 60
+    pad = torch.zeros(b, n, dtype=torch.bool)
+    code = torch.randn(b, 1, 1).expand(b, n, 1).contiguous()  # the shortcut: every point of a window has the window's code
+    spread = torch.randn(b, n, 1)  # what we want: the points of a window differ
+    assert float(jepa.sigreg(code[~pad], max_n=10**9)) < 0.02  # pooled over the batch the shortcut looks fine
+    assert float(jepa.sigreg_windows(code, pad)) > 20 * float(jepa.sigreg_windows(spread, pad))
+    code.requires_grad_(True)
+    jepa.sigreg_windows(code, pad).backward()
+    assert torch.isfinite(code.grad).all() and code.grad.abs().sum() > 0
+
+
+def test_ln3_recipes():
+    from experiments.recipe import read_recipe
+
+    old, new = read_recipe("experiments/recipes/enc_ln2.toml"), read_recipe("experiments/recipes/enc_ln3.toml")
+    assert {k for k in set(new) | set(old) if new.get(k) != old.get(k)} == {"sig_group"} and new["sig_group"] == "window"
+    for name, keys in (("enc_ln2b", {"period_balance"}), ("enc_ln2c", {"windows", "lam_max"}), ("enc_ln2d", {"extra_share"})):
+        r = read_recipe(f"experiments/recipes/{name}.toml")
+        assert {k for k in set(r) | set(new) if r.get(k) != new.get(k)} - {"wandb_group"} == keys, name
+        assert r["sig_group"] == "window"
+
+
+@pytest.fixture(scope="module")
+def ln3_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("ln3") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_ln3.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_ln3_trains_and_keeps_the_setting(ln3_run):
+    enc, _ = load_encoder(str(ln3_run / "mae.pt"), "cpu")
+    assert enc.model.sig_group == "window" and enc.model.jepa_hparams["sig_group"] == "window"
+    tr = rows(ln3_run, "train")
+    assert tr and all(torch.isfinite(torch.tensor([r["lejepa_sig"], r["loss"]])).all() for r in tr)
+
+
+def test_old_checkpoints_have_no_sig_group_key(lt1_run):
+    enc, _ = load_encoder(str(lt1_run / "mae.pt"), "cpu")
+    assert enc.model.sig_group == "batch" and "sig_group" not in enc.model.jepa_hparams and "target_err" not in enc.model.jepa_hparams
+
+
+# ------------------------------------------------------------------ draws balanced by class (enc_ln2k, enc_ln3k)
+
+
+def test_class_weights():
+    from experiments.windows import class_weights
+
+    lab = ["ECL"] * 740 + ["RR"] * 190 + ["ROT"] * 45 + ["LPV"] * 12 + ["CEP"] * 3
+    w = class_weights(lab, cap=20.0)
+    lab = np.asarray(lab)
+    share = {c: w[lab == c].sum() / w.sum() for c in set(lab)}
+    assert abs(w.mean() - 1) < 1e-9 and abs(w.max() / w.min() - 20.0) < 1e-9
+    assert abs(share["ECL"] - share["RR"]) < 1e-9 and abs(share["ECL"] - share["ROT"]) < 1e-9  # under the cap: equal shares
+    assert share["CEP"] < share["LPV"] < share["ECL"]  # at the cap: 20 x as often as an ECL star, not more
+    assert np.allclose(class_weights(lab, cap=0.0), 1.0)
+    full = class_weights(lab, cap=1e9)
+    assert np.allclose([full[lab == c].sum() for c in set(lab)], len(lab) / 5)
+
+
+def test_class_balance_recipes_and_loader():
+    from experiments.recipe import read_recipe
+    from experiments.windows import frame_loader
+
+    for name, base in (("enc_ln2k", "enc_ln2"), ("enc_ln3k", "enc_ln3")):
+        new, old = read_recipe(f"experiments/recipes/{name}.toml"), read_recipe(f"experiments/recipes/{base}.toml")
+        assert {k for k in set(new) | set(old) if new.get(k) != old.get(k)} - {"wandb_group"} == {"class_balance"}, name
+    with pytest.raises(ValueError):
+        frame_loader([], None, None, 4, train=True, period_balance=20.0, class_balance=20.0)
+
+
+@pytest.fixture(scope="module")
+def ln3k_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("ln3k") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_ln3k.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_ln3k_trains(ln3k_run):
+    a = json.load(open(ln3k_run / "args.json"))
+    assert a["class_balance"] == 20.0 and a["sig_group"] == "window" and a["period_balance"] == 0.0
+    tr = rows(ln3k_run, "train")
+    assert tr and all(torch.isfinite(torch.tensor(r["loss"])) for r in tr)

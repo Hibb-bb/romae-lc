@@ -120,6 +120,9 @@ def add_frame_args(
         "99% of the ZTF records do)"
     )
     g.add_argument("--window", type=float, default=window, help="window, days")
+    g.add_argument("--windows", type=float, nargs="+", default=None, metavar="DAYS",
+                   help="training only: every training window takes its length from this list (among the lengths the star's "
+                   "time span can host), still with at most --max-tokens points. Validation and every test card keep --window")
     g.add_argument(
         "--advance",
         type=float,
@@ -142,7 +145,45 @@ def frame_config(args, n_frames: int | None = None) -> FrameConfig:
         min_tokens=args.min_tokens,
         max_tokens=args.max_tokens,
         with_err=True,
+        windows=tuple(args.windows) if getattr(args, "windows", None) else None,
     )
+
+
+def period_weights(periods, cap: float = 20.0, n_bins: int = 30) -> np.ndarray:
+    """How often to draw each star so that every range of log period is seen about equally often.
+
+    The periods are put in ``n_bins`` equal bins of log period. The weight of a star is 1 / the number of
+    stars in its bin, so every bin with stars gets the same total weight. Then the weights are cut so that
+    the largest is at most ``cap`` times the smallest: a bin with very few stars is not repeated without
+    limit. A star without a period (NaN, 0) gets the median weight. The weights have mean 1."""
+    p = np.asarray([float(x) if x is not None else np.nan for x in periods], dtype=np.float64)
+    ok = np.isfinite(p) & (p > 0)
+    w = np.ones(len(p))
+    if ok.sum() >= 2 and cap > 1:
+        lp = np.log10(p[ok])
+        edges = np.linspace(lp.min(), lp.max() + 1e-9, n_bins + 1)
+        idx = np.clip(np.searchsorted(edges, lp, side="right") - 1, 0, n_bins - 1)
+        raw = 1.0 / np.bincount(idx, minlength=n_bins)[idx]
+        raw = np.minimum(raw, raw.min() * cap)
+        w[ok] = raw
+        w[~ok] = np.median(raw)
+    return w / w.mean()
+
+
+def class_weights(labels, cap: float = 20.0) -> np.ndarray:
+    """How often to draw each star so that every class is seen about equally often.
+
+    The weight of a star is 1 / the number of stars of its class, so every class gets the same total
+    weight. Then the weights are cut so that the largest is at most ``cap`` times the smallest: a class
+    with very few stars is not repeated without limit. The weights have mean 1. This uses the class labels,
+    but only to choose which stars are drawn: the model never gets a label."""
+    lab = np.asarray([str(x) for x in labels], dtype=object)
+    w = np.ones(len(lab))
+    if len(lab) and cap > 1:
+        _, inv, counts = np.unique(lab, return_inverse=True, return_counts=True)
+        raw = 1.0 / counts[inv]
+        w = np.minimum(raw, raw.min() * cap)
+    return w / w.mean()
 
 
 def frame_loader(
@@ -156,25 +197,62 @@ def frame_loader(
     persistent=False,
     prefetch=2,
     pin_memory=False,
+    period_balance: float = 0.0,
+    n_main: int | None = None,
+    extra_share: float = 0.0,
+    class_balance: float = 0.0,
 ) -> DataLoader:
     """Per-time-step padded token batches of frame sequences; a ``train``
     loader shuffles, drops the last batch and redraws windows every epoch.
-    ``loader.dataset.indices`` says which records survived the span filter."""
+    ``loader.dataset.indices`` says which records survived the span filter.
+
+    ``period_balance`` > 1 (training only): stars are drawn with :func:`period_weights` and that cap, with
+    replacement. ``loader.star_weights`` holds the weights.
+
+    ``class_balance`` > 1 (training only): the same with :func:`class_weights` on the records' superclass
+    (``meta["superclass_str"]``). Not together with ``period_balance``.
+
+    ``n_main`` and ``extra_share`` (training only): the first ``n_main`` records are the main set and the
+    rest an extra set (synthetic stars). The extra stars get the share ``extra_share`` of the draws, each
+    of them equally often. ``period_balance`` then only shapes the draws inside the main set. An epoch
+    has as many draws as the main set has stars, so its length does not change."""
+    if period_balance > 1 and class_balance > 1:
+        raise ValueError("period_balance and class_balance cannot both be on")
     ds = FrameDataset(records, cfg, seed=seed, epoch_seed=train)
+    sampler, weights = None, None
+    idx = np.asarray(ds.indices)
+    main = idx < (len(records) if n_main is None else n_main)
+    mixed = train and extra_share > 0 and (~main).any()
+    if train and (period_balance > 1 or class_balance > 1 or mixed):
+        weights = np.ones(len(idx))
+        if period_balance > 1:
+            weights[main] = period_weights([records[i].period for i in idx[main]], period_balance)
+        if class_balance > 1:
+            weights[main] = class_weights([records[i].meta.get("superclass_str", "?") for i in idx[main]], class_balance)
+        if mixed:
+            if not 0 < extra_share < 1:
+                raise ValueError(f"extra_share must be between 0 and 1, got {extra_share}")
+            weights[main] *= (1 - extra_share) / weights[main].sum()
+            weights[~main] *= extra_share / weights[~main].sum()
+            weights /= weights.mean()
+        sampler = torch.utils.data.WeightedRandomSampler(torch.as_tensor(weights, dtype=torch.double), int(main.sum()), replacement=True)
     kw = dict(
         persistent_workers=persistent and workers > 0,
         prefetch_factor=prefetch if workers > 0 else None,
         pin_memory=pin_memory,
     )
-    return DataLoader(
+    loader = DataLoader(
         ds,
         batch_size,
-        shuffle=train,
+        shuffle=train and sampler is None,
+        sampler=sampler,
         drop_last=train and len(ds) > batch_size,
         num_workers=workers,
         collate_fn=spec.collate(),
         **kw,
     )
+    loader.star_weights = weights
+    return loader
 
 
 def fuse_frames(frames: Sequence) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

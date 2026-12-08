@@ -225,6 +225,55 @@ Expected large gains, in the order to try them:
 Expected small gains, one ablation table near the end: normalisation (RMSNorm), activation, and similar
 small parts of the transformer.
 
+### Recipe tests on the new base (started 2026-12-02)
+
+What the per-class numbers said (whole light curves, ZTF test stars, first candidate, exact / with half
+or double; `period/breakdown.py`):
+
+| Class | Stars | Our model (`enc_o3_ph`) | Best classical tool |
+|---|---|---|---|
+| Eclipsing | 4,023 | 0.86 / 0.89 | 0.67 / 0.90 (LS + doubling) |
+| RR Lyrae | 1,034 | 0.85 / 0.89 | 0.90 / 0.90 (phase dispersion) |
+| Rotators | 243 | 0.50 / 0.58 | 0.34 / 0.60 |
+| LPV | 63 | 0.08 / 0.11 | 0.44 / 0.51 |
+| Delta Scuti | 26 | 0.46 / 0.62 | 0.77 / 0.81 |
+| Cepheids | 19 | 0.68 / 0.79 | 0.84 / 0.95 |
+
+Two different problems. Cepheids, RR Lyrae and delta Scuti stars: the true period is among our
+candidates (Cepheids top 5: 1.00, RR Lyrae top 5: 0.96, delta Scuti top 10: 0.88) but ranked wrong.
+LPVs: the first candidate is near the true period (median ratio 1.08) but almost never within 1 %,
+because a 250-day window cannot pin down a 200-day period.
+
+The base run is `enc_ln2` (no EMA, no reconstruction head, brightness-only target, standardised targets):
+class F1 0.575, period peak within 10 % 0.849, forecast 0.65 / 0.71 / 0.49 (Fourier fit 0.59 / 0.66 / 0.44).
+It keeps the error as an input: the twin without it (`enc_ln2x`) is lower everywhere (forecast 0.57 /
+0.67 / 0.46, period peak 0.838, class F1 0.557).
+
+One change at a time, then the winners together:
+
+| Run | Change against `enc_ln2` | Question |
+|---|---|---|
+| `enc_ln2x` | no error input (done) | does the error matter? Yes. |
+| `enc_ln2b` | `period_balance = 20`: every range of log period drawn about equally often | delta Scuti stars and Cepheids, without hurting the rest? RR Lyrae get half the draws: watch them. |
+| `enc_ln2c` | `windows = [250, 500, 1000, 2000]` days, 256 points at most, time encoding up to 4,000 days | LPVs and sparse stars? |
+| `enc_ln2d` | a quarter of the draws are synthetic stars with exact periods, 0.03 to 500 days, 13 shapes | rare shapes? |
+| E | everything that helped | do the gains add up? |
+
+How to judge: VALIDATION stars, whole light curves, first candidate, per class; single windows with 16
+to 64 points; speed. The rare classes are tiny (about 25 delta Scuti stars and 20 Cepheids), so decide
+on the three rare classes pooled (about 110 stars) and on a synthetic test set of rare shapes. A change
+wins when the pooled rare classes gain at least 0.10 exact and eclipsing binaries, RR Lyrae and the
+overall number lose at most 0.01.
+
+Parked by the user (2026-12-02): re-ranking the top 5 by the energy test (it costs run time), and Chen
+stars with periods verified by a classical search (it is distillation from the classical tools; only
+if the rare classes are still behind after B, C and D).
+
+The runs train on a second machine (branch `quest-jobs-and-nan-guard` holds its job settings). A step
+with a non-finite loss or gradient is skipped (`train_step`); the cause of those steps is not known yet.
+It hit every run with the brightness-only target at a fixed step (12,900 to 13,000 with batch 256,
+32,000 to 32,100 with batch 160).
+
 ## Open questions and risks
 
 - Window length. The model reads 250-day windows. One TESS sector is a month; PS1 and Gaia have a few
