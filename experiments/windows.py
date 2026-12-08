@@ -170,6 +170,22 @@ def period_weights(periods, cap: float = 20.0, n_bins: int = 30) -> np.ndarray:
     return w / w.mean()
 
 
+def class_weights(labels, cap: float = 20.0) -> np.ndarray:
+    """How often to draw each star so that every class is seen about equally often.
+
+    The weight of a star is 1 / the number of stars of its class, so every class gets the same total
+    weight. Then the weights are cut so that the largest is at most ``cap`` times the smallest: a class
+    with very few stars is not repeated without limit. The weights have mean 1. This uses the class labels,
+    but only to choose which stars are drawn: the model never gets a label."""
+    lab = np.asarray([str(x) for x in labels], dtype=object)
+    w = np.ones(len(lab))
+    if len(lab) and cap > 1:
+        _, inv, counts = np.unique(lab, return_inverse=True, return_counts=True)
+        raw = 1.0 / counts[inv]
+        w = np.minimum(raw, raw.min() * cap)
+    return w / w.mean()
+
+
 def frame_loader(
     records,
     cfg: FrameConfig,
@@ -184,6 +200,7 @@ def frame_loader(
     period_balance: float = 0.0,
     n_main: int | None = None,
     extra_share: float = 0.0,
+    class_balance: float = 0.0,
 ) -> DataLoader:
     """Per-time-step padded token batches of frame sequences; a ``train``
     loader shuffles, drops the last batch and redraws windows every epoch.
@@ -192,19 +209,26 @@ def frame_loader(
     ``period_balance`` > 1 (training only): stars are drawn with :func:`period_weights` and that cap, with
     replacement. ``loader.star_weights`` holds the weights.
 
+    ``class_balance`` > 1 (training only): the same with :func:`class_weights` on the records' superclass
+    (``meta["superclass_str"]``). Not together with ``period_balance``.
+
     ``n_main`` and ``extra_share`` (training only): the first ``n_main`` records are the main set and the
     rest an extra set (synthetic stars). The extra stars get the share ``extra_share`` of the draws, each
     of them equally often. ``period_balance`` then only shapes the draws inside the main set. An epoch
     has as many draws as the main set has stars, so its length does not change."""
+    if period_balance > 1 and class_balance > 1:
+        raise ValueError("period_balance and class_balance cannot both be on")
     ds = FrameDataset(records, cfg, seed=seed, epoch_seed=train)
     sampler, weights = None, None
     idx = np.asarray(ds.indices)
     main = idx < (len(records) if n_main is None else n_main)
     mixed = train and extra_share > 0 and (~main).any()
-    if train and (period_balance > 1 or mixed):
+    if train and (period_balance > 1 or class_balance > 1 or mixed):
         weights = np.ones(len(idx))
         if period_balance > 1:
             weights[main] = period_weights([records[i].period for i in idx[main]], period_balance)
+        if class_balance > 1:
+            weights[main] = class_weights([records[i].meta.get("superclass_str", "?") for i in idx[main]], class_balance)
         if mixed:
             if not 0 < extra_share < 1:
                 raise ValueError(f"extra_share must be between 0 and 1, got {extra_share}")

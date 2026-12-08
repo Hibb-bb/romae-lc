@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -902,3 +903,46 @@ def test_ln3_trains_and_keeps_the_setting(ln3_run):
 def test_old_checkpoints_have_no_sig_group_key(lt1_run):
     enc, _ = load_encoder(str(lt1_run / "mae.pt"), "cpu")
     assert enc.model.sig_group == "batch" and "sig_group" not in enc.model.jepa_hparams and "target_err" not in enc.model.jepa_hparams
+
+
+# ------------------------------------------------------------------ draws balanced by class (enc_ln2k, enc_ln3k)
+
+
+def test_class_weights():
+    from experiments.windows import class_weights
+
+    lab = ["ECL"] * 740 + ["RR"] * 190 + ["ROT"] * 45 + ["LPV"] * 12 + ["CEP"] * 3
+    w = class_weights(lab, cap=20.0)
+    lab = np.asarray(lab)
+    share = {c: w[lab == c].sum() / w.sum() for c in set(lab)}
+    assert abs(w.mean() - 1) < 1e-9 and abs(w.max() / w.min() - 20.0) < 1e-9
+    assert abs(share["ECL"] - share["RR"]) < 1e-9 and abs(share["ECL"] - share["ROT"]) < 1e-9  # under the cap: equal shares
+    assert share["CEP"] < share["LPV"] < share["ECL"]  # at the cap: 20 x as often as an ECL star, not more
+    assert np.allclose(class_weights(lab, cap=0.0), 1.0)
+    full = class_weights(lab, cap=1e9)
+    assert np.allclose([full[lab == c].sum() for c in set(lab)], len(lab) / 5)
+
+
+def test_class_balance_recipes_and_loader():
+    from experiments.recipe import read_recipe
+    from experiments.windows import frame_loader
+
+    for name, base in (("enc_ln2k", "enc_ln2"), ("enc_ln3k", "enc_ln3")):
+        new, old = read_recipe(f"experiments/recipes/{name}.toml"), read_recipe(f"experiments/recipes/{base}.toml")
+        assert {k for k in set(new) | set(old) if new.get(k) != old.get(k)} - {"wandb_group"} == {"class_balance"}, name
+    with pytest.raises(ValueError):
+        frame_loader([], None, None, 4, train=True, period_balance=20.0, class_balance=20.0)
+
+
+@pytest.fixture(scope="module")
+def ln3k_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("ln3k") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_ln3k.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_ln3k_trains(ln3k_run):
+    a = json.load(open(ln3k_run / "args.json"))
+    assert a["class_balance"] == 20.0 and a["sig_group"] == "window" and a["period_balance"] == 0.0
+    tr = rows(ln3k_run, "train")
+    assert tr and all(torch.isfinite(torch.tensor(r["loss"])) for r in tr)

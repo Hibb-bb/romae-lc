@@ -124,7 +124,7 @@ VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_th
 #: ``--target-input``: a checkpoint from before the flag resumes with "values" (the whole value row).
 TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch")
 #: The same for how the training stars are drawn: a checkpoint from before these flags resumes with them off.
-DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None)
+DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None, class_balance=0.0)
 
 
 def check_resumable(ckpt: dict) -> None:
@@ -257,6 +257,10 @@ def add_train_args(parser) -> None:
     g.add_argument("--period-balance", type=float, default=0.0, metavar="CAP",
                    help="draw the training stars so that every range of log period is seen about equally often; no star is drawn "
                    "more than CAP times as often as the least drawn one (20 is a fair start). 0 = off: every star once per epoch")
+    g.add_argument("--class-balance", type=float, default=0.0, metavar="CAP",
+                   help="draw the training stars so that every class (superclass) is seen about equally often; no star is drawn more "
+                   "than CAP times as often as the least drawn one. 0 = off. The labels only choose the draws; the model never gets one. "
+                   "Not together with --period-balance")
     g.add_argument("--out", default="experiments/runs/mae")
     g.add_argument(
         "--no-resume", action="store_true", help="ignore an existing last.pt"
@@ -306,6 +310,8 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
         parser.error("--target-input mag needs --target-tied")
     if args.target_norm and not args.target_tied:
         parser.error("--target-norm needs --target-tied")
+    if args.class_balance > 1 and args.period_balance > 1:
+        parser.error("--class-balance and --period-balance cannot both be on")
     if args.sig_group != "batch" and not args.target_tied:
         parser.error("--sig-group window needs --target-tied")
     if args.target_err != "log" and (args.target_tied or not (args.jepa and args.jepa_no_ema)):
@@ -392,12 +398,17 @@ def build_loaders(args, data, cfg, spec, extra=()):
         prefetch=args.prefetch,
         pin_memory=args.pin_memory,
         period_balance=args.period_balance,
+        class_balance=args.class_balance,
         n_main=n_main,
         extra_share=args.extra_share if extra else 0.0,
     )
     if loader.star_weights is not None:
         w = loader.star_weights
         is_extra = np.asarray(loader.dataset.indices) >= n_main
+        if args.class_balance > 1:  # the share of the draws per class, before and after
+            lab = np.asarray([str(loader.dataset.records[i].meta.get("superclass_str", "?")) for i in loader.dataset.indices], dtype=object)
+            parts = [f"{c} {(lab == c).mean():.1%} -> {w[lab == c].sum() / w.sum():.1%}" for c in sorted(set(lab), key=lambda c: -(lab == c).sum())]
+            print(f"class balance cap {args.class_balance:g}: share of the stars -> share of the draws: " + ", ".join(parts))
         print(f"weighted draws (period balance cap {args.period_balance:g}, {int(is_extra.sum())} extra stars with "
               f"{w[is_extra].sum() / w.sum():.1%} of the draws): weights from {w.min():.3f} to {w.max():.3f} (mean 1); "
               f"the most drawn 1 % of the stars get {np.sort(w)[-max(1, len(w) // 100):].sum() / w.sum():.1%} of the draws")  # fmt: skip

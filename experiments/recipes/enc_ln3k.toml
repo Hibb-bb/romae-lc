@@ -1,0 +1,11 @@
+# enc_ln3k: enc_ln3 with the training stars drawn balanced by class. See enc_ln2k for the reason.
+# How it differs from enc_ln3 (enc_ln2 with SIGReg inside every window):
+# - class_balance = 20: every class is seen about equally often; no star more than 20 times as often as
+#   an eclipsing binary.
+# With enc_ln2, enc_ln2k and enc_ln3 this gives a 2 x 2 table: SIGReg over the batch or inside a window,
+# with or without the balance.
+extends = "enc_ln3.toml"
+wandb_group = "period_recipe"
+
+[train]
+class_balance = 20.0
