@@ -82,7 +82,7 @@ After the merge, check that the tests pass (CPU, about 2 minutes):
 CUDA_VISIBLE_DEVICES= python -m pytest experiments/tests/test_tied.py experiments/tests/test_recipe.py -q
 ```
 
-Expected: all pass (51 in `test_tied.py`).
+Expected: all pass (38 in `test_tied.py`).
 
 ## Start the runs
 
