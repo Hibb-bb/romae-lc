@@ -8,7 +8,9 @@
 #   half as often (19 % -> 10 %). No class label is used, only the training period.
 # Judge on the VALIDATION stars, whole light curves, per class (period.breakdown): the rare classes pooled
 # must gain, eclipsing binaries and RR Lyrae must not lose more than 0.01.
-extends = "enc_ln2.toml"
+# From 2026-12-08 the base of this run is enc_ln3 (enc_ln2 with SIGReg inside every window), not enc_ln2.
+# The name is kept because the job was already in the queue. Compare it with enc_ln3.
+extends = "enc_ln3.toml"
 wandb_group = "period_recipe"
 
 [train]

@@ -122,7 +122,7 @@ REMOVED_OPTIONS = dict(
 VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_thin=0, view_keep_thin=0.12, star_pool="mean")
 #: The same for the tied target (``--target-tied``): a checkpoint without the flag resumes with it off.
 #: ``--target-input``: a checkpoint from before the flag resumes with "values" (the whole value row).
-TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False)
+TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch")
 #: The same for how the training stars are drawn: a checkpoint from before these flags resumes with them off.
 DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None)
 
@@ -236,6 +236,12 @@ def add_train_args(parser) -> None:
                         "mag: only the magnitude, so the error (almost the same for every point of a star) cannot be in the target")
     g.add_argument("--target-norm", action="store_true",
                    help="--target-tied: standardise the targets (mean 0, std 1) with the statistics of the batch, so the prediction loss cannot shrink them to one point")
+    g.add_argument("--sig-group", choices=["batch", "window"], default="batch",
+                   help="--target-tied: what SIGReg compares. batch: the targets of all points of the batch, pooled. "
+                        "window: the targets inside one window (one star), each window by itself")
+    g.add_argument("--target-err", choices=["log", "zero"], default="log",
+                   help="--jepa-no-ema with encoder targets: zero = the targets come from one more encoder pass over the global views "
+                        "without the error. The views that predict keep the error")
     g.add_argument("--jepa-init", default=None, help="warm start the JEPA encoder (and the target copy) from this masked-autoencoder mae.pt")
     g.add_argument("--eval-every", type=int, default=2500)
     g.add_argument("--ckpt-every", type=int, default=1000)
@@ -300,6 +306,10 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
         parser.error("--target-input mag needs --target-tied")
     if args.target_norm and not args.target_tied:
         parser.error("--target-norm needs --target-tied")
+    if args.sig_group != "batch" and not args.target_tied:
+        parser.error("--sig-group window needs --target-tied")
+    if args.target_err != "log" and (args.target_tied or not (args.jepa and args.jepa_no_ema)):
+        parser.error("--target-err zero needs --jepa --jepa-no-ema and not --target-tied")
     if args.views_predict == "local" and args.views[1] < 1:
         parser.error("--views-predict local needs at least one local view (--views)")
     resolve_model_args(args)
@@ -428,6 +438,8 @@ def build_model(args, ckpt, spec: TokenSpec, ladder: Ladder, fail: Callable) -> 
             **(dict(target_tied=True) if args.target_tied else {}),
             **(dict(target_input=args.target_input) if args.target_input != "values" else {}),
             **(dict(target_norm=True) if args.target_norm else {}),
+            **(dict(target_err=args.target_err) if args.target_err != "log" else {}),
+            **(dict(sig_group=args.sig_group) if args.sig_group != "batch" else {}),
         )  # fmt: skip
         if args.jepa_no_ema and (args.jepa_proj <= 0 or args.jepa_recon_weight > 0 or args.forecast_tail is not None):
             fail("--jepa-no-ema needs --jepa-proj > 0 and no reconstruction or forecast tail")

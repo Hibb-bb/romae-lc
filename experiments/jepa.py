@@ -78,6 +78,42 @@ def sigreg(z: torch.Tensor, num_slices: int = 64, t_max: float = 3.0, n_t: int =
     return torch.trapezoid(err * w, tt, dim=-1).mean() * 10
 
 
+def sigreg_windows(z: torch.Tensor, pad: torch.Tensor, num_slices: int = 64, t_max: float = 3.0, n_t: int = 17,
+                   min_points: int = 8, chunk: int = 64) -> torch.Tensor:
+    """SIGReg inside every window: the statistic of :func:`sigreg` over the real points of ONE window
+    (``z [b, n, d]``, ``pad [b, n]`` True at padding), then the mean over the windows.
+
+    :func:`sigreg` pools the points of all windows of a batch, so it only asks for the right spread across
+    the batch. Differences between stars alone can give that. Here every window must have the spread by
+    itself, so what is the same for all points of a window (which star it is) cannot carry any of it.
+    A window is one star's row of the batch. Windows with fewer than ``min_points`` real points are left out.
+    The directions are the same for every window of a call. With ``d = 1`` every direction is +1 or -1 and
+    gives the same value, so one direction is used. The scale (x 10) is that of :func:`sigreg`."""
+    b, n, d = z.shape
+    real = (~pad).to(z.dtype)
+    cnt = real.sum(1)
+    use = cnt >= min_points
+    if not use.any():
+        return z.sum() * 0.0
+    if d == 1:
+        A = torch.ones(1, 1, device=z.device, dtype=z.dtype)
+    else:
+        A = torch.randn(d, num_slices, device=z.device, dtype=z.dtype)
+        norm = A.norm(dim=0, keepdim=True)
+        A = torch.where(norm > 0, A / norm.clamp_min(torch.finfo(A.dtype).tiny), torch.full_like(A, d ** -0.5))
+    tt = torch.linspace(0, t_max, n_t, device=z.device, dtype=z.dtype)
+    target = w = torch.exp(-0.5 * tt ** 2)
+    denom = cnt.clamp(min=1)[:, None, None]
+    total = z.new_zeros(b)
+    for a in range(0, A.shape[1], chunk):
+        x = (z @ A[:, a : a + chunk])[..., None] * tt  # [b, n, S, n_t]
+        m = real[:, :, None, None]
+        re, im = (x.cos() * m).sum(1) / denom, (x.sin() * m).sum(1) / denom  # [b, S, n_t]
+        total = total + torch.trapezoid(((re - target) ** 2 + im ** 2) * w, tt, dim=-1).sum(-1)
+    per_window = total / A.shape[1] * 10
+    return (per_window * use).sum() / use.sum()
+
+
 def within_share(x: torch.Tensor, pad: torch.Tensor) -> float:
     """Share of the variance of ``x [b, n, d]`` that is inside a window, over the real points (``pad [b, n]``
     is True at padding). It is 1 - variance of the per-window means / total variance, summed over the
@@ -127,6 +163,8 @@ class TokenJEPA(nn.Module):
         target_tied: bool = False,
         target_input: str = "values",
         target_norm: bool = False,
+        target_err: str = "log",
+        sig_group: str = "batch",
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -198,6 +236,23 @@ class TokenJEPA(nn.Module):
         self.target_norm = bool(target_norm)
         if self.target_norm and not self.target_tied:
             raise ValueError("target_norm needs the tied target (target_tied=True)")
+        # target_err (encoder targets only, so not with target_tied): "zero" = the targets come from one more
+        # encoder pass over the global views in which the error channel is 0. The views that predict, the
+        # spectral layer's loss and every evaluation keep the error. The target then cannot hold the error.
+        self.target_err = str(target_err)
+        if self.target_err not in ("log", "zero"):
+            raise ValueError(f"target_err must be 'log' or 'zero', got {target_err!r}")
+        if self.target_err == "zero" and (self.target_tied or not self.no_ema):
+            raise ValueError("target_err='zero' needs the no-EMA form with encoder targets (no_ema=True, target_tied=False)")
+        # sig_group (tied target only): what SIGReg compares. "batch": the targets of all real points of the batch,
+        # pooled (the first form). "window": the targets of one window (one star's row), each window by itself
+        # (:func:`sigreg_windows`). The standardising of target_norm stays over the batch (it needs running
+        # statistics for the evaluation); SIGReg then pulls every window to mean 0 and spread 1 by itself.
+        self.sig_group = str(sig_group)
+        if self.sig_group not in ("batch", "window"):
+            raise ValueError(f"sig_group must be 'batch' or 'window', got {sig_group!r}")
+        if self.sig_group == "window" and not self.target_tied:
+            raise ValueError("sig_group='window' needs the tied target (target_tied=True)")
         if self.target_norm:
             self.register_buffer("tied_mean", torch.zeros(self.proj_dim))
             self.register_buffer("tied_var", torch.ones(self.proj_dim))
@@ -214,7 +269,9 @@ class TokenJEPA(nn.Module):
                     **({"star_pool": self.star_pool} if self.star_pool != "mean" else {}),
                     **({"target_tied": True} if self.target_tied else {}),
                     **({"target_input": self.target_input} if self.target_input != "values" else {}),
-                    **({"target_norm": True} if self.target_norm else {}))
+                    **({"target_norm": True} if self.target_norm else {}),
+                    **({"target_err": self.target_err} if self.target_err != "log" else {}),
+                    **({"sig_group": self.sig_group} if self.sig_group != "batch" else {}))
 
     @property
     def hparams(self) -> dict:
@@ -488,16 +545,24 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
                        keep_glob=keep_glob, n_thin=n_thin, keep_thin=keep_thin)
     V = n_glob + n_loc  # the views of the token-level loss; the thin views come after them in ``keeps``
 
-    def encode(kv):  # kv [m, b, n] -> per view-row packed outputs
+    def encode(kv, vals_in=None):  # kv [m, b, n] -> per view-row packed outputs
         m = kv.shape[0]
         kk = kv.reshape(m * b, n)
         order, vpad = pack(kk)
-        vals, pos = take(values.repeat(m, 1, 1), positions.repeat(m, 1, 1), order)
+        vals, pos = take((values if vals_in is None else vals_in).repeat(m, 1, 1), positions.repeat(m, 1, 1), order)
         x = enc.embed(vals, pos)
         x, pos_c, pad_c = enc.add_cls(x, pos, vpad)
         x = enc.run_transformer(x, pos_c, pad_c, vals)
         return x, pos_c, pad_c, order, vpad
 
+    tok_t = None
+    if model.target_err == "zero":
+        # the targets: the global views again, with the error channel (1) at 0. This pass comes first, so the
+        # spectral layer's state that the lines below read is the one of the pass with the error.
+        v0 = values.clone()
+        v0[..., 1] = 0.0
+        xt = encode(keeps[:n_glob], v0)[0]
+        tok_t = xt[:, 1:] if enc.use_cls else xt
     xg, pg, padg, og, vpg = encode(keeps[:n_glob])
     aux = None
     if periods is not None and enc.spectral is not None:
@@ -524,7 +589,7 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         D = T.shape[-1]
         has_t = keeps[:n_glob].any(0)  # the points in at least one global view, as without the option
     else:
-        zg = model.proj(tok_g.float()).float()  # [G b, kg, D]; float32 under autocast too
+        zg = model.proj((tok_g if tok_t is None else tok_t).float()).float()  # [G b, kg, D]; float32 under autocast too
         zl = model.proj(tok_l.float()).float()
         D = zg.shape[-1]
         # targets in the window layout: the mean of the global views' projected latents
@@ -556,7 +621,10 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         z_all = T[~pad]
         with torch.autocast(pred.device.type, enabled=False):
             l_pred = (((pred - Tq[None]) ** 2).mean(-1) * count).sum() / count.sum().clamp(min=1)
-            l_sig = sigreg(z_all, num_slices=model.sig_slices, max_n=sig_max_n)
+            if model.sig_group == "window":
+                l_sig = sigreg_windows(T, pad, num_slices=model.sig_slices)
+            else:
+                l_sig = sigreg(z_all, num_slices=model.sig_slices, max_n=sig_max_n)
     else:
         l_pred = (((pred - Tq[None]) ** 2).mean(-1) * w[None]).sum() / (w.sum() * n_pred).clamp(min=1)
         z_all = torch.cat([zg[~vpg], zl[~vpl]])
@@ -564,6 +632,8 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
     with torch.no_grad():
         stats = dict(view_tokens_global=float((~vpg).sum(1).float().mean()), view_tokens_local=float((~vpl).sum(1).float().mean()), target_share=float(has_t.sum() / (~pad).sum()),
                      **({} if tied else {"z_std": float(z_all.std(0).mean())}), pred_std=float(pred[:, w > 0].std(1).mean()))
+        if not tied:  # 0 = one code per window (the shortcut), 1 = the targets differ from point to point
+            stats["target_within"] = within_share(T, pad | ~has_t)
         if tied:
             t_cnt = Tq[None].expand(n_pred, -1, -1, -1)[count > 0]  # the targets of the counted pairs
             var = float(t_cnt.var(0).mean()) if t_cnt.shape[0] > 1 else 0.0

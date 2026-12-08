@@ -14,7 +14,9 @@
 #   the test.
 # Validation and the test card keep the 250-day window, so their numbers compare with enc_ln2.
 # The whole-light-curve test (experiments.eval.period_whole) cuts every star at all four lengths by itself.
-extends = "enc_ln2.toml"
+# From 2026-12-08 the base of this run is enc_ln3 (enc_ln2 with SIGReg inside every window), not enc_ln2.
+# The name is kept because the job was already in the queue. Compare it with enc_ln3.
+extends = "enc_ln3.toml"
 wandb_group = "period_recipe"
 
 [data]

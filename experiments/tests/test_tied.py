@@ -404,7 +404,8 @@ def test_option_off_gives_the_numbers_of_the_old_code(toy, lts1_run):
                 (a, sa), (b, sb) = (outs[0], outs[1]), (outs[2], outs[3])
                 assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and torch.equal(sa, sb)  # bit for bit, the same random draws
                 assert (a[2] is None and b[2] is None) or torch.equal(a[2], b[2])
-                assert a[3] == b[3] and list(a[3]) == list(b[3]) and "tied_std" not in b[3]
+                new = {k: v for k, v in b[3].items() if k != "target_within"}  # a number that was added later, for the log only
+                assert a[3] == new and list(a[3]) == list(new) and "tied_std" not in b[3] and 0.0 <= b[3]["target_within"] <= 1.0
                 if run is not None:
                     assert torch.equal(a[4]["inv"], b[4]["inv"]) and torch.equal(a[4]["sig"], b[4]["sig"]) and a[4]["stats"] == b[4]["stats"]
                 else:
@@ -426,7 +427,7 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False)
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch")
 
 
 def test_target_tied_needs_no_ema(capsys):
@@ -831,3 +832,73 @@ def test_sigreg_unchanged_for_normal_directions():
         err = (x.cos().mean(0) - torch.exp(-0.5 * tt**2)) ** 2 + x.sin().mean(0) ** 2
         want = torch.trapezoid(err * torch.exp(-0.5 * tt**2), tt, dim=-1).mean() * 10
         assert torch.equal(got, want)  # bit for bit the old formula
+
+
+# ------------------------------------------------------------------ SIGReg inside every window (enc_ln3)
+
+
+def test_sigreg_windows_is_sigreg_of_each_window():
+    from experiments import jepa
+
+    torch.manual_seed(0)
+    z = torch.randn(3, 50, 1) * torch.tensor([1.0, 0.3, 2.0])[:, None, None] + torch.tensor([0.0, 1.5, -0.5])[:, None, None]
+    pad = torch.zeros(3, 50, dtype=torch.bool)
+    pad[1, 30:] = True
+    got = jepa.sigreg_windows(z, pad, num_slices=64)
+    want = torch.stack([jepa.sigreg(z[i][~pad[i]], num_slices=64) for i in range(3)]).mean()
+    assert torch.allclose(got, want, atol=1e-6)  # with d = 1 every direction gives the same value
+    z2 = torch.randn(3, 50, 4)
+    torch.manual_seed(1)
+    got2 = jepa.sigreg_windows(z2, pad, num_slices=64)
+    want2 = []
+    for i in range(3):
+        torch.manual_seed(1)
+        want2.append(jepa.sigreg(z2[i][~pad[i]], num_slices=64))
+    assert torch.allclose(got2, torch.stack(want2).mean(), atol=1e-6)
+    pad[2, 5:] = True  # a window with 5 points is left out
+    assert torch.allclose(jepa.sigreg_windows(z, pad), torch.stack([jepa.sigreg(z[i][~pad[i]]) for i in range(2)]).mean(), atol=1e-6)
+
+
+def test_sigreg_windows_sees_one_code_per_window_and_the_pooled_form_does_not():
+    from experiments import jepa
+
+    torch.manual_seed(0)
+    b, n = 400, 60
+    pad = torch.zeros(b, n, dtype=torch.bool)
+    code = torch.randn(b, 1, 1).expand(b, n, 1).contiguous()  # the shortcut: every point of a window has the window's code
+    spread = torch.randn(b, n, 1)  # what we want: the points of a window differ
+    assert float(jepa.sigreg(code[~pad], max_n=10**9)) < 0.02  # pooled over the batch the shortcut looks fine
+    assert float(jepa.sigreg_windows(code, pad)) > 20 * float(jepa.sigreg_windows(spread, pad))
+    code.requires_grad_(True)
+    jepa.sigreg_windows(code, pad).backward()
+    assert torch.isfinite(code.grad).all() and code.grad.abs().sum() > 0
+
+
+def test_ln3_recipes():
+    from experiments.recipe import read_recipe
+
+    old, new = read_recipe("experiments/recipes/enc_ln2.toml"), read_recipe("experiments/recipes/enc_ln3.toml")
+    assert {k for k in set(new) | set(old) if new.get(k) != old.get(k)} == {"sig_group"} and new["sig_group"] == "window"
+    for name, keys in (("enc_ln2b", {"period_balance"}), ("enc_ln2c", {"windows", "lam_max"}), ("enc_ln2d", {"extra_share"})):
+        r = read_recipe(f"experiments/recipes/{name}.toml")
+        assert {k for k in set(r) | set(new) if r.get(k) != new.get(k)} - {"wandb_group"} == keys, name
+        assert r["sig_group"] == "window"
+
+
+@pytest.fixture(scope="module")
+def ln3_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("ln3") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_ln3.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_ln3_trains_and_keeps_the_setting(ln3_run):
+    enc, _ = load_encoder(str(ln3_run / "mae.pt"), "cpu")
+    assert enc.model.sig_group == "window" and enc.model.jepa_hparams["sig_group"] == "window"
+    tr = rows(ln3_run, "train")
+    assert tr and all(torch.isfinite(torch.tensor([r["lejepa_sig"], r["loss"]])).all() for r in tr)
+
+
+def test_old_checkpoints_have_no_sig_group_key(lt1_run):
+    enc, _ = load_encoder(str(lt1_run / "mae.pt"), "cpu")
+    assert enc.model.sig_group == "batch" and "sig_group" not in enc.model.jepa_hparams and "target_err" not in enc.model.jepa_hparams

@@ -1,0 +1,18 @@
+# enc_ln3: enc_ln2 with SIGReg inside every window. The base run from 2026-12-08 on.
+# In enc_ln2, SIGReg pooled the targets of all points of a batch. So it only asked for the right spread
+# across the batch, and differences between stars can give that (the shortcut found on 11-23; the tied
+# target closed it another way).
+# How it differs from enc_ln2:
+# - sig_group = "window": SIGReg is computed over the points of one window (one star), each window by
+#   itself, and the mean over the windows is taken. A training step has one window per star (n_frames = 1),
+#   so per window is also per star.
+# The targets are still standardised over the batch (target_norm).
+# Watch in the log: lejepa_tied_within must stay near 1 and lejepa_pred_r2 near 0.8, as in enc_ln2.
+# lejepa_sig will be higher than in enc_ln2 (0.13): one function of the brightness cannot make the
+# brightness of every star bell-shaped (an eclipsing binary is flat with dips), and a window has at most
+# 256 points.
+extends = "enc_ln2.toml"
+wandb_group = "lejepa"
+
+[jepa]
+sig_group = "window"    # SIGReg inside every window, not over the pooled batch

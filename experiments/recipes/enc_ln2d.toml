@@ -9,7 +9,9 @@
 # How it differs from enc_ln2:
 # - extra_share = 0.25: a quarter of the training draws are synthetic stars. An epoch keeps its length.
 # Validation, the probes and every test use real stars only.
-extends = "enc_ln2.toml"
+# From 2026-12-08 the base of this run is enc_ln3 (enc_ln2 with SIGReg inside every window), not enc_ln2.
+# The name is kept because the job was already in the queue. Compare it with enc_ln3.
+extends = "enc_ln3.toml"
 wandb_group = "period_recipe"
 
 [train]
