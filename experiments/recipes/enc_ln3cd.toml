@@ -1,0 +1,23 @@
+# enc_ln3cd: enc_ln3 with mixed window lengths (test C) and synthetic stars (test D) together.
+# Test E of the period plan.
+# Why: on validation stars (whole light curves, first candidate within 1 %, 2026-12-09) C and D each
+# helped a different rare class and cost nothing on the large ones:
+#   enc_ln2 / C (enc_ln2c) / D (enc_ln2d): LPV 0.08 / 0.27 / 0.20, DSCT 0.43 / 0.32 / 0.64,
+#   ROT 0.53 / 0.54 / 0.57, all stars 0.832 / 0.839 / 0.836.
+# Neither reached the bar by itself (rare classes together +0.10). This run asks if the gains add up.
+# How it differs from enc_ln3 (see enc_ln2c.toml and enc_ln2d.toml for the reasons of each part):
+# - windows = [250, 500, 1000, 2000] and lam_max = 4000, as in enc_ln2c.
+# - extra_share = 0.25: a quarter of the training draws are synthetic stars, as in enc_ln2d. A synthetic
+#   star has the times of a real star, so it is cut at the mixed lengths like any other star.
+# Give the path of the synthetic set on the command line:
+#   train.sh enc_ln3cd --extra-data $SYN/SYN-ZTF-train-v0
+# Compare with enc_ln3 (the base), enc_ln2c (C alone) and enc_ln2d (D alone).
+extends = "enc_ln3.toml"
+wandb_group = "period_recipe"
+
+[data]
+windows = [250.0, 500.0, 1000.0, 2000.0]
+lam_max = 4000.0
+
+[train]
+extra_share = 0.25
