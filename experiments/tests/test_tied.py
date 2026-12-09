@@ -880,7 +880,8 @@ def test_ln3_recipes():
 
     old, new = read_recipe("experiments/recipes/enc_ln2.toml"), read_recipe("experiments/recipes/enc_ln3.toml")
     assert {k for k in set(new) | set(old) if new.get(k) != old.get(k)} == {"sig_group"} and new["sig_group"] == "window"
-    for name, keys in (("enc_ln2b", {"period_balance"}), ("enc_ln2c", {"windows", "lam_max"}), ("enc_ln2d", {"extra_share"})):
+    for name, keys in (("enc_ln2b", {"period_balance"}), ("enc_ln2c", {"windows", "lam_max"}), ("enc_ln2d", {"extra_share"}),
+                       ("enc_ln3cd", {"windows", "lam_max", "extra_share"})):
         r = read_recipe(f"experiments/recipes/{name}.toml")
         assert {k for k in set(r) | set(new) if r.get(k) != new.get(k)} - {"wandb_group"} == keys, name
         assert r["sig_group"] == "window"
