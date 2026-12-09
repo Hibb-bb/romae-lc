@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader
 
 from src import FrameDataset, Record, time_shuffle_score
 
-from experiments.data import ANOMALY_CLASSES, fine_class, subset, superclass
+from experiments.data import is_anomaly, subset, superclass
 
 
 def _standardize(z_tr, z_va):
@@ -143,14 +143,14 @@ def probe_metrics(
     superclass mean, so class-level period differences do not count) and
     per superclass with at least ``min_train`` / ``min_val`` records
     (``r2_by_superclass``, with every superclass's validation count in
-    ``n_by_superclass``). Records of the :data:`ANOMALY_CLASSES` are left out
-    of the class probe (fit and score; ``n_class_excluded`` counts them) and
-    kept in every period metric."""
+    ``n_by_superclass``). Anomaly records (:func:`~experiments.data.is_anomaly`)
+    are left out of the class probe (fit and score; ``n_class_excluded`` counts
+    them) and kept in every period metric."""
     y_tr, y_va = (np.array([r.label for r in rs]) for rs in (r_tr, r_va))
     # records without a period (the Chen set: no clean fold) stay out of the period metrics; unlabelled ones out of the class probe
     p_tr, p_va = (np.log10(np.array([float(r.period) if r.period and r.period > 0 else np.nan for r in rs])) for rs in (r_tr, r_va))
     k_tr, k_va = (
-        np.array([fine_class(r) not in ANOMALY_CLASSES and r.label >= 0 for r in rs], dtype=bool)
+        np.array([not is_anomaly(r) and r.label >= 0 for r in rs], dtype=bool)
         for rs in (r_tr, r_va)
     )
     out = linear_probe(z_tr[k_tr], y_tr[k_tr], z_va[k_va], y_va[k_va], n_classes)

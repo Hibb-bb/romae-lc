@@ -233,3 +233,59 @@ def test_probe_metrics_and_baseline(records):
     )
     assert line == "ROT 0.10/5 ECL 0.50/10 X 0.20/1"
     assert describe_probe(m).startswith("probe acc")
+
+
+def test_is_anomaly_reads_flag_and_name():
+    """An anomaly must be found whichever way its set marks it.
+
+    The PC sets of 2026-12 and later carry a boolean ``anom_flag`` and label the star with its parent
+    class, so a test against ANOMALY_CLASSES alone matches nothing and silently keeps every anomaly in
+    the class probe. The earlier sets have no flag and spell the anomaly in ``class_str``."""
+    from src import Record
+    from experiments.data import ANOMALY_CLASSES, fine_class, is_anomaly
+
+    def rec(fine, flag=None):
+        meta = {"class_str": fine, "superclass_str": "RR"}
+        if flag is not None:
+            meta["anom_flag"] = flag
+        return Record(np.zeros(1, np.float32), np.zeros(1, np.float32), np.ones(1, np.float32),
+                      np.zeros(1, np.int64), 0, 1.0, meta)  # fmt: skip
+
+    new_anom, new_norm = rec("RRAB", True), rec("RRAB", False)
+    assert is_anomaly(new_anom) and not is_anomaly(new_norm)
+    assert fine_class(new_anom) not in ANOMALY_CLASSES  # the name test cannot see it: that is the bug
+    old_anom, old_norm = rec("RRab-Blazhko"), rec("RRAB")  # no flag column at all
+    assert is_anomaly(old_anom) and not is_anomaly(old_norm)
+    assert all(is_anomaly(rec(c)) for c in ANOMALY_CLASSES)
+    assert is_anomaly(rec("EW/EB", True)) and is_anomaly(rec("RRc-Blazhko", False))  # either mark counts
+
+
+def test_object_table_marks_anomalies(records):
+    """``object_table`` carries the anomaly mark, so the card and the RF can exclude the rows: the
+    class names no longer tell them apart."""
+    import copy
+
+    from experiments.period_probe import object_table
+
+    recs = copy.deepcopy(list(records))  # the fixture is module-scoped: do not touch its meta
+    for i, r in enumerate(recs):
+        r.meta["class_str"] = r.meta["superclass_str"] = "RRAB"
+        r.meta["anom_flag"] = i < 3
+    n = len(recs)
+    cache = {
+        "objects": {"train": {"index": torch.arange(n), "period": torch.ones(n)}},
+        "z": torch.zeros(n, 4),
+    }
+    rows = [np.array([i]) for i in range(n)]
+    import experiments.period_probe as pp
+
+    pooled = dict(keep=np.ones(n, bool), mean=np.zeros((n, 4), np.float32), max=np.zeros((n, 4), np.float32),
+                  n_valid=np.ones(n), points=np.ones(n), first_start=np.zeros(n), rows=rows)  # fmt: skip
+    old = pp.pool_latents
+    pp.pool_latents = lambda *a, **k: pooled
+    try:
+        tab = object_table(cache, "train", recs, [0, 1], 1)
+    finally:
+        pp.pool_latents = old
+    assert tab["anom"].dtype == bool and tab["anom"].sum() == 3
+    assert list(tab["anom"][:3]) == [True, True, True] and not tab["anom"][3:].any()

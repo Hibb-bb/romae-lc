@@ -106,6 +106,16 @@ def fine_class(record: Record) -> str:
 ANOMALY_CLASSES = ("RRab-Blazhko", "RRc-Blazhko", "EW/EB-OC")
 
 
+def is_anomaly(record: Record) -> bool:
+    """True for an anomaly star, however its set spells it.
+
+    The PC sets of 2026-12 and later carry a boolean ``anom_flag`` column and give the star the label of
+    its parent class (a Blazhko RRab is ``RRAB``), so :data:`ANOMALY_CLASSES` matches nothing in them and
+    a name test silently keeps every anomaly. The earlier sets have no flag and spell the anomaly in
+    ``class_str``. Either mark counts, so one test serves both and a mixed set as well."""
+    return bool(record.meta.get("anom_flag", False)) or fine_class(record) in ANOMALY_CLASSES
+
+
 def survey_list(value) -> tuple[str, ...] | None:
     """The ``--surveys`` value as a tuple of survey names in the order of ``PC_SURVEYS``.
     None, an empty list and ``all`` mean "not set" (every band) and give None."""

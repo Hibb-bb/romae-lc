@@ -390,7 +390,8 @@ def load_pc(
 
     Returns:
         Records with ``label = classes.index(row[label_field])``, ``period``
-        and ``meta = dict(id, class_str, superclass_str, t0, source, surveys)``.
+        and ``meta = dict(id, class_str, superclass_str, t0, source, surveys)``,
+        plus ``anom_flag`` for a set that has that column.
         ``id`` is the star's ``gaia_dr3_source_id`` and ``surveys`` is the
         tuple given here (``None`` when not set).
     """
@@ -419,6 +420,10 @@ def load_pc(
     )
     class_str, super_str = ds["class_str"], ds["superclass_str"]
     ids = ds["gaia_dr3_source_id"] if "gaia_dr3_source_id" in ds.column_names else None
+    # The newer PC sets mark an anomaly in its own column and give it the label of its parent class;
+    # the older ones spell it in class_str instead (experiments.data.ANOMALY_CLASSES). The column is
+    # therefore optional, and experiments.data.is_anomaly reads whichever of the two a set carries.
+    anom = ds["anom_flag"] if "anom_flag" in ds.column_names else None
 
     lc = ds.data.column("lightcurve").combine_chunks()  # StructArray
     bands = tuple(bands)
@@ -480,6 +485,8 @@ def load_pc(
             source=str(source),
             surveys=surveys,
         )
+        if anom is not None:
+            meta["anom_flag"] = bool(anom[i])
         records.append(
             Record(
                 (t - t0).astype(np.float32)[order],

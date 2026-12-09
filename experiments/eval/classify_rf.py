@@ -22,7 +22,6 @@ from pathlib import Path
 
 import numpy as np
 
-from experiments.data import ANOMALY_CLASSES
 from experiments.eval.common_eval import star_tables
 from experiments.utils import dump_json
 
@@ -141,7 +140,7 @@ def run(args):
     for s, tab in tables.items():
         keep = np.ones(len(tab["fine"]), dtype=bool)
         if args.exclude_anomaly:
-            keep &= ~np.isin(tab["fine"], ANOMALY_CLASSES)
+            keep &= ~tab["anom"]
         if args.n_objects and keep.sum() > args.n_objects:
             idx = np.flatnonzero(keep)
             keep[:] = False
