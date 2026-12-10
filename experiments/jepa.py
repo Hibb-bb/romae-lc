@@ -114,6 +114,23 @@ def sigreg_windows(z: torch.Tensor, pad: torch.Tensor, num_slices: int = 64, t_m
     return (per_window * use).sum() / use.sum()
 
 
+def read_within(x: torch.Tensor, y: torch.Tensor, pad: torch.Tensor) -> float:
+    """R^2 of the least-squares straight-line read of ``y [b, n]`` from ``x [b, n, d]`` over the real points
+    (``pad`` True at padding), after the mean of every window is taken off ``x`` and ``y``. So it says what
+    ``x`` holds about ``y`` INSIDE a window; what differs between windows cannot help. Fitted and scored on
+    the same points (a number to watch, not a test). 0 when ``y`` does not vary inside the windows."""
+    x, y = x.detach().double(), y.detach().double()
+    real = (~pad).double()
+    cnt = real.sum(1, keepdim=True).clamp(min=1)
+    x = (x - (x * real[..., None]).sum(1, keepdim=True) / cnt[..., None])[~pad]
+    y = (y - (y * real).sum(1, keepdim=True) / cnt)[~pad]
+    tot = float((y * y).sum())
+    if tot <= 0 or x.shape[0] <= x.shape[1]:
+        return 0.0
+    coef = torch.linalg.solve(x.T @ x + 1e-8 * torch.eye(x.shape[1], dtype=x.dtype, device=x.device), x.T @ y)
+    return 1.0 - float(((y - x @ coef) ** 2).sum()) / tot
+
+
 def within_share(x: torch.Tensor, pad: torch.Tensor) -> float:
     """Share of the variance of ``x [b, n, d]`` that is inside a window, over the real points (``pad [b, n]``
     is True at padding). It is 1 - variance of the per-window means / total variance, summed over the
@@ -165,6 +182,7 @@ class TokenJEPA(nn.Module):
         target_norm: bool = False,
         target_err: str = "log",
         sig_group: str = "batch",
+        pred_hidden: bool = False,
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -244,15 +262,22 @@ class TokenJEPA(nn.Module):
             raise ValueError(f"target_err must be 'log' or 'zero', got {target_err!r}")
         if self.target_err == "zero" and (self.target_tied or not self.no_ema):
             raise ValueError("target_err='zero' needs the no-EMA form with encoder targets (no_ema=True, target_tied=False)")
-        # sig_group (tied target only): what SIGReg compares. "batch": the targets of all real points of the batch,
+        # sig_group (no-EMA form): what SIGReg compares. "batch": the targets of all real points of the batch,
         # pooled (the first form). "window": the targets of one window (one star's row), each window by itself
         # (:func:`sigreg_windows`). The standardising of target_norm stays over the batch (it needs running
         # statistics for the evaluation); SIGReg then pulls every window to mean 0 and spread 1 by itself.
         self.sig_group = str(sig_group)
         if self.sig_group not in ("batch", "window"):
             raise ValueError(f"sig_group must be 'batch' or 'window', got {sig_group!r}")
-        if self.sig_group == "window" and not self.target_tied:
-            raise ValueError("sig_group='window' needs the tied target (target_tied=True)")
+        if self.sig_group == "window" and not self.no_ema:
+            raise ValueError("sig_group='window' needs the no-EMA form (no_ema=True)")
+        # With encoder targets (no tied target) "window" puts SIGReg on the targets of the points of one
+        # window, each window by itself, and on nothing else. One code per star then fails in every window.
+        # pred_hidden (encoder targets): the prediction loss counts a (view, point) pair only when the
+        # predicting view did not keep the point. The tied target always does this.
+        self.pred_hidden = bool(pred_hidden)
+        if self.pred_hidden and (self.target_tied or not self.no_ema):
+            raise ValueError("pred_hidden needs the no-EMA form with encoder targets (the tied target already counts hidden points only)")
         if self.target_norm:
             self.register_buffer("tied_mean", torch.zeros(self.proj_dim))
             self.register_buffer("tied_var", torch.ones(self.proj_dim))
@@ -271,7 +296,8 @@ class TokenJEPA(nn.Module):
                     **({"target_input": self.target_input} if self.target_input != "values" else {}),
                     **({"target_norm": True} if self.target_norm else {}),
                     **({"target_err": self.target_err} if self.target_err != "log" else {}),
-                    **({"sig_group": self.sig_group} if self.sig_group != "batch" else {}))
+                    **({"sig_group": self.sig_group} if self.sig_group != "batch" else {}),
+                    **({"pred_hidden": True} if self.pred_hidden else {}))
 
     @property
     def hparams(self) -> dict:
@@ -626,14 +652,30 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
             else:
                 l_sig = sigreg(z_all, num_slices=model.sig_slices, max_n=sig_max_n)
     else:
-        l_pred = (((pred - Tq[None]) ** 2).mean(-1) * w[None]).sum() / (w.sum() * n_pred).clamp(min=1)
+        count = w[None].expand(n_pred, -1, -1)
+        if model.pred_hidden:  # only the pairs where the predicting view did not keep the point
+            kept = keeps[n_glob if predict == "local" else 0:V].gather(2, qo[None].expand(n_pred, -1, -1))
+            count = ((~qpad)[None] & ~kept).float()
+        l_pred = (((pred - Tq[None]) ** 2).mean(-1) * count).sum() / count.sum().clamp(min=1)
         z_all = torch.cat([zg[~vpg], zl[~vpl]])
-        l_sig = sigreg(z_all.float(), num_slices=model.sig_slices, max_n=sig_max_n)
+        if model.sig_group == "window":  # on the targets, inside every window
+            with torch.autocast(pred.device.type, enabled=False):
+                l_sig = sigreg_windows(T.float(), pad | ~has_t, num_slices=model.sig_slices)
+        else:
+            l_sig = sigreg(z_all.float(), num_slices=model.sig_slices, max_n=sig_max_n)
     with torch.no_grad():
         stats = dict(view_tokens_global=float((~vpg).sum(1).float().mean()), view_tokens_local=float((~vpl).sum(1).float().mean()), target_share=float(has_t.sum() / (~pad).sum()),
                      **({} if tied else {"z_std": float(z_all.std(0).mean())}), pred_std=float(pred[:, w > 0].std(1).mean()))
         if not tied:  # 0 = one code per window (the shortcut), 1 = the targets differ from point to point
             stats["target_within"] = within_share(T, pad | ~has_t)
+            # what a straight-line read of the target gives, inside a window (the window's mean taken off both
+            # sides): the brightness of the point (wanted) and its time (the shortcut: the predictor is told it)
+            stats["target_mag_r2"] = read_within(T, values[..., 0], pad | ~has_t)
+            stats["target_time_r2"] = read_within(T, t_days, pad | ~has_t)
+            if model.pred_hidden:
+                t_cnt = Tq[None].expand(n_pred, -1, -1, -1)[count > 0]
+                var = float(t_cnt.var(0).mean()) if t_cnt.shape[0] > 1 else 0.0
+                stats.update(hidden_share=float(count.sum() / (w.sum() * n_pred).clamp(min=1)), pred_r2=1.0 - float(l_pred) / var if var > 0 else 0.0)
         if tied:
             t_cnt = Tq[None].expand(n_pred, -1, -1, -1)[count > 0]  # the targets of the counted pairs
             var = float(t_cnt.var(0).mean()) if t_cnt.shape[0] > 1 else 0.0

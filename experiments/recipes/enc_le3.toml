@@ -1,0 +1,38 @@
+# enc_le3: the encoder is its own target, the target has no error, SIGReg inside every window.
+# The simple form: one encoder, no EMA, no reconstruction head, no separate target network, no star term.
+# The counterpart of enc_ln3 (which has a small target network that reads the brightness of the point).
+# How it works:
+# - The target of a point is the encoder's output at that point (16 numbers after the projection), the
+#   mean over the global views that hold the point.
+# - target_err = "zero": the targets come from one more pass over the global views in which the error
+#   channel is 0. The views that predict keep the error. So the target cannot be filled with the error,
+#   which is almost the same for every point of a star.
+# - sig_group = "window": SIGReg is on the targets of one window (one star), each window by itself. One
+#   code per star (the shortcut of enc_le1 and enc_ls1: 0.3 % of the targets' variance inside a window)
+#   fails this test in every window.
+# - pred_hidden: the prediction loss counts a point only for the views that did not keep it, as with the
+#   tied target. A kept point is in the view's input, so predicting it is a copy.
+# Everything else is enc_ln3's: the views, the batch, the steps, the spectral layer.
+# Watch in the log:
+# - lejepa_target_within: share of the targets' variance inside a window. Must be far from 0.
+# - lejepa_target_mag_r2: what a straight-line read of the target gives of the point's brightness, inside
+#   a window. This is the number that says if the idea works. Near 0 = the target holds no brightness.
+# - lejepa_target_time_r2: the same for the point's time. The predictor is told the time of the point,
+#   so a target that is only a function of time is free to predict. High here and low above = that shortcut
+#   (enc_le2: 46 % of the variance inside a window, brightness R^2 0.000).
+# - lejepa_pred_r2: how much of the hidden points' targets the predictor explains.
+# The time number is a straight-line read: a target that holds the time in waves would not show in it.
+extends = "enc_le2.toml"
+wandb_group = "lejepa"
+
+[jepa]
+target_err = "zero"
+sig_group = "window"
+pred_hidden = true
+
+[views]
+views_thin = 0          # no thin views: they only feed the star term
+
+[star]
+star_weight = 0.0       # no star term
+star_pool = "mean"

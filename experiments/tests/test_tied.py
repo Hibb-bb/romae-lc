@@ -405,7 +405,7 @@ def test_option_off_gives_the_numbers_of_the_old_code(toy, lts1_run):
                 (a, sa), (b, sb) = (outs[0], outs[1]), (outs[2], outs[3])
                 assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and torch.equal(sa, sb)  # bit for bit, the same random draws
                 assert (a[2] is None and b[2] is None) or torch.equal(a[2], b[2])
-                new = {k: v for k, v in b[3].items() if k != "target_within"}  # a number that was added later, for the log only
+                new = {k: v for k, v in b[3].items() if k not in ("target_within", "target_mag_r2", "target_time_r2")}  # a number that was added later, for the log only
                 assert a[3] == new and list(a[3]) == list(new) and "tied_std" not in b[3] and 0.0 <= b[3]["target_within"] <= 1.0
                 if run is not None:
                     assert torch.equal(a[4]["inv"], b[4]["inv"]) and torch.equal(a[4]["sig"], b[4]["sig"]) and a[4]["stats"] == b[4]["stats"]
@@ -428,7 +428,7 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch")
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False)
 
 
 def test_target_tied_needs_no_ema(capsys):
@@ -947,3 +947,55 @@ def test_ln3k_trains(ln3k_run):
     assert a["class_balance"] == 20.0 and a["sig_group"] == "window" and a["period_balance"] == 0.0
     tr = rows(ln3k_run, "train")
     assert tr and all(torch.isfinite(torch.tensor(r["loss"])) for r in tr)
+
+
+# ---------------------------------------------------------------- enc_le3: encoder targets without the error, SIGReg per window
+def test_read_within():
+    g = torch.Generator().manual_seed(0)
+    b, n = 6, 40
+    y = torch.randn(b, n, generator=g)
+    pad = torch.zeros(b, n, dtype=torch.bool)
+    pad[:, 30:] = True
+    star = torch.randn(b, 1, 3, generator=g).expand(b, n, 3)  # one code per window: nothing about y inside a window
+    assert jepa.read_within(star, y, pad) == pytest.approx(0.0, abs=1e-6)
+    holds = torch.cat([star[..., :2], (2.0 * y + 5.0 * torch.arange(b)[:, None])[..., None]], -1)  # y, plus a shift per window
+    assert jepa.read_within(holds, y, pad) == pytest.approx(1.0, abs=1e-6)
+    noisy = torch.cat([star[..., :2], (y + torch.randn(b, n, generator=g))[..., None]], -1)
+    assert 0.2 < jepa.read_within(noisy, y, pad) < 0.8
+    assert jepa.read_within(holds, torch.ones(b, n), pad) == 0.0  # y does not vary inside the windows
+
+
+def test_le3_recipe():
+    from experiments.recipe import read_recipe
+
+    ln3, le3, le2 = (read_recipe(f"experiments/recipes/{n}.toml") for n in ("enc_ln3", "enc_le3", "enc_le2"))
+    assert {k for k in set(le3) | set(le2) if le3.get(k) != le2.get(k)} == {"target_err", "sig_group", "pred_hidden", "views_thin", "star_weight", "star_pool"}
+    # against enc_ln3: only the target differs (and the unused star numbers that enc_le2 carries)
+    assert {k for k in set(le3) | set(ln3) if le3.get(k) != ln3.get(k)} - {"star_lambda", "view_keep_thin", "star_weight", "star_pool", "views_thin"} == {
+        "jepa_proj", "pred_hidden", "target_err", "target_input", "target_norm", "target_tied"}
+    assert le3["star_weight"] == 0.0 and le3["sig_group"] == "window" and le3["target_err"] == "zero"
+
+
+@pytest.fixture(scope="module")
+def le3_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("le3") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_le3.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_le3_trains_and_keeps_the_setting(le3_run):
+    enc, _ = load_encoder(str(le3_run / "mae.pt"), "cpu")
+    h = enc.model.jepa_hparams
+    assert h["sig_group"] == "window" and h["target_err"] == "zero" and h["pred_hidden"] is True and "target_tied" not in h
+    assert enc.model.star_proj is None and enc.model.tied is None
+    tr = rows(le3_run, "train")
+    keys = ("loss", "lejepa_pred", "lejepa_sig", "lejepa_target_within", "lejepa_target_mag_r2", "lejepa_target_time_r2", "lejepa_pred_r2", "lejepa_hidden_share")
+    assert tr and all(torch.isfinite(torch.tensor([r[k] for k in keys])).all() for r in tr)
+    assert all(0.0 < r["lejepa_hidden_share"] < 1.0 for r in tr)  # a local view keeps some of the query points
+
+
+def test_le3_options_need_the_no_ema_form():
+    kw = dict(decoder=dict(d_model=16, nhead=2, depth=1), encoder=dict(d_model=16, nhead=2, depth=1), n_channels=4, n_axes=2, proj_dim=4)
+    for bad in (dict(sig_group="window"), dict(pred_hidden=True), dict(no_ema=True, target_tied=True, pred_hidden=True)):
+        with pytest.raises((ValueError, TypeError)):
+            TokenJEPA(**kw, **bad)
