@@ -355,3 +355,57 @@ def test_hand_baseline(roots, tmp_path):
     from dataclasses import replace
 
     assert np.array_equal(rf_xsurvey.slot_features(rec), rf_xsurvey.slot_features(replace(rec, band=rec.band - 3)))
+
+
+# ---- the fair table: encode --bands / --half and experiments.eval.retrieval_pairs
+
+
+def test_subset_points_bands_and_halves(roots):
+    rec = load_data(data_ns(roots[0]), splits=("test",))["test"][0]
+    g, r = PC_BANDS.index("g_ZTF"), PC_BANDS.index("r_ZTF")
+    only = encode.subset_points(rec, [g])
+    assert set(only.band.tolist()) == {g} and len(only.t) == int((rec.band == g).sum())
+    assert np.array_equal(only.y, rec.y[rec.band == g])  # the values are not scaled again
+    odd, even = encode.subset_points(rec, [g, r], "odd"), encode.subset_points(rec, [g, r], "even")
+    assert len(odd.t) + len(even.t) == int(np.isin(rec.band, [g, r]).sum())
+    for b in (g, r):  # the halves share no point, and each is every second point in time order
+        to, te = np.sort(odd.t[odd.band == b]), np.sort(even.t[even.band == b])
+        assert not set(to.tolist()) & set(te.tolist())
+        assert np.array_equal(np.sort(np.concatenate([to, te])), np.sort(rec.t[rec.band == b]))
+        assert to[0] < te[0] and abs(len(to) - len(te)) <= 1
+    with pytest.raises(ValueError):
+        encode.subset_points(rec, None, "third")
+
+
+def test_fair_table_end_to_end(roots, ckpt, tmp_path):
+    from experiments.eval import retrieval_pairs as rp
+
+    def cache(name, *flags):
+        out = tmp_path / f"{name}.pt"
+        encode.main(["--ckpt", str(ckpt), "--data", str(roots[0]), "--surveys", "all", "--splits", "test", "--out", str(out), "--device", "cpu", *flags])
+        return str(out)
+
+    g = cache("g", "--bands", "g_ZTF")
+    meta = torch.load(g, weights_only=False)["meta"]
+    assert meta["bands"] == ["g_ZTF"] and meta["half"] is None
+    odd, even = cache("odd", "--bands", "r_ZTF", "--half", "odd"), cache("even", "--bands", "r_ZTF", "--half", "even")
+    assert torch.load(odd, weights_only=False)["meta"]["half"] == "odd"
+    res = rp.main(["--pair", "ceiling", odd, even, "--pair", "same", g, g, "--name", "t", "--out", str(tmp_path)])
+    assert res["same_stars"] and res["n_common"] >= 2
+    rows = res["pairs"]
+    assert rows["ceiling"]["n"] == rows["same"]["n"] == res["n_common"]  # every row on the same stars
+    assert rows["same"]["raw"]["top1"] == 1.0 and rows["same"]["centred"]["median_rank"] == 1.0  # a cache against itself
+    assert (tmp_path / "t_pairs.json").exists()
+    with pytest.raises(SystemExit):
+        encode.main(["--ckpt", str(ckpt), "--data", str(roots[0]), "--splits", "test", "--out", str(tmp_path / "x.pt"), "--device", "cpu", "--bands", "g_NOPE"])
+
+
+def test_side_probe_and_centring():
+    from experiments.eval import retrieval_pairs as rp
+
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal((200, 8))
+    assert abs(rp.side_probe(a, a + 0.01 * rng.standard_normal(a.shape)) - 0.5) < 0.12  # the same vectors: chance
+    assert rp.side_probe(a, a + 3.0) > 0.95                                               # a constant shift: told apart at once
+    row = rp.pair_row(a, a + 3.0)
+    assert row["centred"]["top1"] == 1.0 and row["n"] == 200                              # and centring takes it off

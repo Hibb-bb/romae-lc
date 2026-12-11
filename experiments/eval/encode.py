@@ -70,6 +70,7 @@ from torch.utils.data import DataLoader
 
 from experiments.checkpoint import load_encoder
 from experiments.data import data_args_from, fine_class, load_data, superclass, survey_list
+from src.data import PC_BANDS
 from experiments.utils import add_device_arg, dump_json, get_device
 from experiments.windows import WindowDataset, make_collate
 
@@ -79,6 +80,22 @@ def _pick(n_records: int, n: int | None, seed: int) -> list[int]:
     if n is None or n >= n_records:
         return list(range(n_records))
     return np.sort(np.random.default_rng(seed).choice(n_records, n, replace=False)).tolist()
+
+
+def subset_points(record, band_ids=None, half=None):
+    """``record`` with only the points of ``band_ids`` (None: every band) and, with ``half``, every second
+    point of each band in time order (``"odd"``: the 1st, 3rd, ...; ``"even"``: the 2nd, 4th, ...). The
+    values are not scaled again."""
+    keep = np.ones(len(record.t), dtype=bool) if band_ids is None else np.isin(record.band, band_ids)
+    if half is not None:
+        if half not in ("odd", "even"):
+            raise ValueError(f"half must be 'odd' or 'even', got {half!r}")
+        want = 0 if half == "odd" else 1
+        for b in np.unique(record.band[keep]):
+            rows = np.flatnonzero(keep & (record.band == b))
+            rows = rows[np.argsort(record.t[rows], kind="stable")]
+            keep[rows[np.arange(len(rows)) % 2 != want]] = False
+    return replace(record, t=record.t[keep], y=record.y[keep], err=record.err[keep], band=record.band[keep])
 
 
 def main(argv=None):
@@ -108,6 +125,20 @@ def main(argv=None):
         nargs="+",
         default=None,
         help="keep only the bands of these surveys (ZTF, ATLAS, ASASSN); 'all' = every band; default: the checkpoint's",
+    )
+    p.add_argument(
+        "--bands",
+        nargs="+",
+        default=None,
+        help="keep only the points of these bands, by name (g_ZTF, r_ZTF, o_ATLAS, g_ASASSN, ...). Applied after "
+        "the scaling, which is per band, so a band's values are the same with and without the other bands",
+    )
+    p.add_argument(
+        "--half",
+        choices=["odd", "even"],
+        default=None,
+        help="keep every second point of every band (in time order): the odd or the even ones. Two caches, one "
+        "of each, are two views of the same stars that share no point (the scaling still uses all points)",
     )
     p.add_argument("--max-rows", type=int, default=None)
     p.add_argument("--max-objects", type=int, default=None, help="cap per split")
@@ -145,11 +176,25 @@ def main(argv=None):
     surveys = survey_list(data_ns.surveys)
     seed = args.seed if args.seed is not None else int(data_ns.seed or 0)
     data = load_data(data_ns, splits=tuple(args.splits))
+    band_ids = None
+    if args.bands:
+        bad = sorted(set(args.bands) - set(PC_BANDS))
+        if bad:
+            raise SystemExit(f"unknown bands {bad}; known: {', '.join(PC_BANDS)}")
+        band_ids = [PC_BANDS.index(b) for b in args.bands]
     splits = []
     for split in args.splits:
         records = data[split]
         idx = _pick(len(records), args.max_objects, seed)
-        splits.append((split, [records[i] for i in idx], idx))
+        chosen = [records[i] for i in idx]
+        if band_ids is not None or args.half:
+            # a star with fewer than min_tokens points left cannot give a valid window: it is dropped here
+            cut = [subset_points(r, band_ids, args.half) for r in chosen]
+            ok = [j for j, r in enumerate(cut) if len(r.t) >= cfg.min_tokens]
+            print(f"{split}: {len(ok)} of {len(cut)} stars keep at least {cfg.min_tokens} points "
+                  f"(bands {args.bands or 'all'}, half {args.half or 'no'})")
+            chosen, idx = [cut[j] for j in ok], [idx[j] for j in ok]
+        splits.append((split, chosen, idx))
     print(
         f"encoder {enc.kind} (step {meta.step}, dim {enc.dim}) from {args.ckpt}; "
         f"window {cfg.window} d, stride {args.stride}, cap {cap}; "
@@ -228,6 +273,8 @@ def main(argv=None):
         created=dict(encoder_step=meta.step, args=vars(args), seed=seed),
         data=str(data_ns.data),
         surveys=None if surveys is None else list(surveys),
+        bands=None if not args.bands else list(args.bands),
+        half=args.half,
         classes=list(data.classes),
     )
     state = dict(

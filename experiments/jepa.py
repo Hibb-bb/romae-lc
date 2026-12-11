@@ -183,6 +183,7 @@ class TokenJEPA(nn.Module):
         target_err: str = "log",
         sig_group: str = "batch",
         pred_hidden: bool = False,
+        target_alone: bool = False,
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -252,8 +253,8 @@ class TokenJEPA(nn.Module):
         # training. So the prediction loss cannot shrink the targets to one point. SIGReg alone did not stop
         # that: its gradient vanishes when the spread is near 0 (runs enc_lm1, enc_lms1, enc_lm2).
         self.target_norm = bool(target_norm)
-        if self.target_norm and not self.target_tied:
-            raise ValueError("target_norm needs the tied target (target_tied=True)")
+        if self.target_norm and not (self.target_tied or target_alone):
+            raise ValueError("target_norm needs the tied target or the lone-point target (target_tied or target_alone)")
         # target_err (encoder targets only, so not with target_tied): "zero" = the targets come from one more
         # encoder pass over the global views in which the error channel is 0. The views that predict, the
         # spectral layer's loss and every evaluation keep the error. The target then cannot hold the error.
@@ -278,6 +279,13 @@ class TokenJEPA(nn.Module):
         self.pred_hidden = bool(pred_hidden)
         if self.pred_hidden and (self.target_tied or not self.no_ema):
             raise ValueError("pred_hidden needs the no-EMA form with encoder targets (the tied target already counts hidden points only)")
+        # target_alone (encoder targets): the target of a point is the encoder's output on that point ALONE: one
+        # pass in which every point is its own sequence, with its time set to the window's start and its error
+        # at 0. A point by itself cannot know when it was taken, so the target cannot hold the time (which the
+        # predictor is told, and which enc_le3 filled its targets with). It holds the brightness and the band.
+        self.target_alone = bool(target_alone)
+        if self.target_alone and (self.target_tied or not self.no_ema or self.proj_dim <= 0 or self.target_err != "log"):
+            raise ValueError("target_alone needs the no-EMA form with encoder targets, a projection, and target_err='log'")
         if self.target_norm:
             self.register_buffer("tied_mean", torch.zeros(self.proj_dim))
             self.register_buffer("tied_var", torch.ones(self.proj_dim))
@@ -297,7 +305,8 @@ class TokenJEPA(nn.Module):
                     **({"target_norm": True} if self.target_norm else {}),
                     **({"target_err": self.target_err} if self.target_err != "log" else {}),
                     **({"sig_group": self.sig_group} if self.sig_group != "batch" else {}),
-                    **({"pred_hidden": True} if self.pred_hidden else {}))
+                    **({"pred_hidden": True} if self.pred_hidden else {}),
+                    **({"target_alone": True} if self.target_alone else {}))
 
     @property
     def hparams(self) -> dict:
@@ -394,6 +403,28 @@ class TokenJEPA(nn.Module):
         if len(picked) == 0:
             raise ValueError("--jepa-init copied nothing")
 
+    def alone_target(self, values: torch.Tensor, positions: torch.Tensor, pad: torch.Tensor | None = None) -> torch.Tensor:
+        """The lone-point target of every point (``target_alone``): ``values [b, n, C]``, ``positions [b, n_axes, n]``
+        -> ``[b, n, proj_dim]``. Every point is its own sequence (after the CLS, when there is one), with its
+        time set to the window's start and its error (channel 1) at 0. So the result depends on the point's
+        brightness and band only: not on its time and not on any other point. No spectral layer in this pass:
+        one point has no spectrum, and the layer's stored state stays as it is. Not detached.
+
+        With ``target_norm`` the result is standardised over the real points of the call, as in
+        :meth:`tied_target` (``pad [b, n]``, True at padding). Without it the targets can shrink to 0: the
+        prediction loss falls with their size, and SIGReg did not stop it (short run of 12-11: SIGReg stayed
+        at 2.01 for 4,000 steps, pred_r2 below 0)."""
+        enc = self.context
+        b, n = values.shape[:2]
+        v1 = values.reshape(b * n, 1, -1).clone()
+        if v1.shape[-1] > 1:
+            v1[..., 1] = 0.0
+        p1 = positions.permute(0, 2, 1).reshape(b * n, -1, 1).clone()
+        p1[:, 0] = 1.0
+        x1, pc1, _ = enc.add_cls(enc.embed(v1, p1), p1, None)
+        x1 = enc.transformer(x1, enc.rotations(pc1), None)
+        return self._standardise(self.proj(x1[:, -1].float()).float().view(b, n, -1), pad)
+
     def tied_target(self, values: torch.Tensor, pad: torch.Tensor | None = None) -> torch.Tensor:
         """The tied target of every point: ``tied`` of its own value row. ``values [..., n_channels]`` gives
         ``[..., proj_dim]``. Float32, also under bf16 autocast. Always pass the whole value row: with
@@ -405,9 +436,15 @@ class TokenJEPA(nn.Module):
         if self.target_input == "mag":
             values = values[..., :1]
         with torch.autocast(values.device.type, enabled=False):
-            t = self.tied(values.float()).float()
-            if not self.target_norm:
-                return t
+            return self._standardise(self.tied(values.float()).float(), pad)
+
+    def _standardise(self, t: torch.Tensor, pad: torch.Tensor | None) -> torch.Tensor:
+        """``target_norm``: ``t [..., proj_dim]`` to mean 0 and spread 1 per dimension (see :meth:`tied_target`).
+        Unchanged without the option."""
+        if not self.target_norm:
+            return t
+        with torch.autocast(t.device.type, enabled=False):
+            t = t.float()
             if self.training and pad is not None and int((~pad).sum()) > 1:
                 real = t[~pad]
                 mean, var = real.mean(0), real.var(0)
@@ -628,6 +665,8 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
             cnt.scatter_add_(1, og[rows], w)
         has_t = cnt > 0
         T = zsum / cnt.clamp(min=1)[..., None]
+        if model.target_alone:
+            T = model.alone_target(values, positions, pad)
     qo, qpad = pack(has_t)
     q_pos = positions.gather(2, qo[:, None].expand(-1, positions.shape[1], -1))
     Tq = T.gather(1, qo[..., None].expand(-1, -1, D))
@@ -672,6 +711,8 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
             # sides): the brightness of the point (wanted) and its time (the shortcut: the predictor is told it)
             stats["target_mag_r2"] = read_within(T, values[..., 0], pad | ~has_t)
             stats["target_time_r2"] = read_within(T, t_days, pad | ~has_t)
+            if positions.shape[1] > 1:  # the band (its wavelength coordinate): the predictor is told it too
+                stats["target_band_r2"] = read_within(T, positions[:, 1].float(), pad | ~has_t)
             if model.pred_hidden:
                 t_cnt = Tq[None].expand(n_pred, -1, -1, -1)[count > 0]
                 var = float(t_cnt.var(0).mean()) if t_cnt.shape[0] > 1 else 0.0
