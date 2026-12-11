@@ -1,0 +1,21 @@
+# enc_le3xa: enc_le3x (no error) with the scaling that keeps the amplitude (--norm asinh).
+# It completes the 2 x 2 of the error and the amplitude over enc_le3, enc_le3a and enc_le3x:
+#
+#                        standard scaling          --norm asinh
+#   error in      enc_le3   amplitude only         enc_le3a  amplitude twice over
+#                           through the error                (values and error)
+#   no error      enc_le3x  no amplitude at all    enc_le3xa amplitude from the values alone
+#
+# The question: enc_le3a adds the amplitude to a model that already had a way to it, so a gain there is
+# hard to read -- the error carries the size that the standard scaling removes (enc_le3x's note). Here
+# there is no error, so the values are the only route and the gain over enc_le3x is the amplitude itself.
+# If enc_le3xa reaches enc_le3a, the error was never needed for the size; if it reaches enc_le3x instead,
+# the amplitude in the values is not usable and the error was doing something else.
+# target_err stays enc_le3x's "log": with no error in the input there is nothing to remove from the
+# target, so one encoder and one pass.
+# Everything else is enc_le3x's.
+extends = "enc_le3x.toml"
+wandb_group = "no_err"
+
+[data]
+norm = "asinh"
