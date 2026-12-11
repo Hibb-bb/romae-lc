@@ -1,0 +1,9 @@
+# enc_le3l: enc_le3 with a lower SIGReg weight (0.02, enc_le3 has 0.05). Nothing else differs.
+# The question: is the per-window SIGReg too strong at 0.05? A clean periodic star cannot meet it fully
+# (its latents lie on a loop, not in a 16-number cloud), so a lower weight may leave more room for the
+# prediction. The risk: SIGReg is the only term here that stops the targets from shrinking to one value.
+# Watch lejepa_pred_std and lejepa_target_within: both falling towards 0 = too low.
+extends = "enc_le3.toml"
+
+[jepa]
+sig_lambda = 0.02

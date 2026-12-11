@@ -1,0 +1,15 @@
+# enc_le3x: enc_le3 without the error. The model sees the brightness only.
+# The question: is the error needed at all? The Gaia reads (experiments.eval.gaia_probe, enc_ln2 against
+# enc_ln2x) say the error adds nothing to the shape of the curve; it only tells the size that the
+# standardisation removes (mean brightness, amplitude).
+# With no error in the input, the targets need no second pass without it: target_err goes back to "log",
+# so the targets are the encoder's output on the global views. One encoder, one pass.
+# Everything else is enc_le3's.
+extends = "enc_le3.toml"
+wandb_group = "no_err"
+
+[model]
+err_input = "zero"      # the model gets no error
+
+[jepa]
+target_err = "log"      # no extra target pass (there is no error to remove)

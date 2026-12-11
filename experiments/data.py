@@ -74,6 +74,14 @@ def add_data_args(parser: argparse.ArgumentParser) -> None:
         help="normalise every star with the median and scatter of its FIRST this many days only "
         "(per band), so nothing later leaks into the statistics; default: the whole light curve",
     )
+    g.add_argument(
+        "--norm",
+        default="standard",
+        choices=("standard", "asinh"),
+        help="how every band of a star is scaled. standard: (y - median) / scatter, so every star has scatter 1 and "
+        "its amplitude is gone. asinh: asinh((y - median) / --norm-soft): the median goes, the amplitude stays",
+    )
+    g.add_argument("--norm-soft", type=float, default=0.05, help="--norm asinh: the turning point, in magnitudes")
     g.add_argument("--n-sim", type=int, default=256, help="--data sim: stars")
     g.add_argument("--seed", type=int, default=0)
 
@@ -120,6 +128,18 @@ def survey_list(value) -> tuple[str, ...] | None:
     return tuple(s for s in PC_SURVEYS if s in names)
 
 
+def norm_kwargs(args) -> dict:
+    """The scaling arguments of :func:`src.normalize` for a run's data arguments (a Namespace or a
+    checkpoint's saved dict). A run from before ``--norm`` has no entry: the standard scaling."""
+    get = args.get if isinstance(args, dict) else lambda k, d=None: getattr(args, k, d)
+    kind = get("norm", None) or "standard"
+    if kind == "standard":
+        return {}
+    if kind == "asinh":
+        return dict(scale="asinh", soft=float(get("norm_soft", None) or 0.05))
+    raise ValueError(f"--norm must be standard or asinh, got {kind!r}")
+
+
 def load_data(args, splits: Sequence[str] = ("train", "validation")) -> Data:
     """Load and standardise the requested splits (see :class:`Data`)."""
     surveys = survey_list(getattr(args, "surveys", None))
@@ -137,7 +157,7 @@ def load_data(args, splits: Sequence[str] = ("train", "validation")) -> Data:
             "train": order[2 * n_val :],
         }
         nd = getattr(args, "norm_days", None)
-        out = {s: [normalize(records[i], ref_days=nd) for i in parts[s]] for s in splits}
+        out = {s: [normalize(records[i], ref_days=nd, **norm_kwargs(args)) for i in parts[s]] for s in splits}
         wl = {i: s.wavelength_nm for i, s in enumerate(DEFAULT_SURVEYS)}
         return Data(out, CLASSES, wl)
     classes = class_vocabulary(args.data)
@@ -157,11 +177,11 @@ def load_data(args, splits: Sequence[str] = ("train", "validation")) -> Data:
         )
         if keep:
             recs = [r for r in recs if classes[r.label] in keep]
-        out[split] = [normalize(r, ref_days=getattr(args, "norm_days", None)) for r in recs]
+        out[split] = [normalize(r, ref_days=getattr(args, "norm_days", None), **norm_kwargs(args)) for r in recs]
     return Data(out, classes, wavelengths_for(PC_BANDS))
 
 
-DATA_KEYS = ("data", "classes", "max_rows", "min_points", "n_sim", "seed", "norm_days", "surveys")
+DATA_KEYS = ("data", "classes", "max_rows", "min_points", "n_sim", "seed", "norm_days", "surveys", "norm", "norm_soft")
 
 
 def data_args_from(saved: dict, overrides=None) -> argparse.Namespace:

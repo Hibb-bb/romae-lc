@@ -75,7 +75,7 @@ import numpy as np
 import torch
 
 from experiments.checkpoint import load_encoder
-from experiments.data import survey_list
+from experiments.data import norm_kwargs, survey_list
 from experiments.eval.common_eval import run_name, spectral_layers
 from experiments.utils import add_device_arg, get_device
 from src import PC_BANDS, FrameConfig, Record, load_pc, normalize
@@ -229,7 +229,7 @@ def pooled_normalize(rec: Record, eps: float = 1e-6) -> Record:
     return Record(rec.t, y / scale, rec.err.astype(np.float32) / scale, rec.band, rec.label, rec.period, rec.meta)
 
 
-def frame_of(row: dict, norm: str = "points") -> tuple:
+def frame_of(row: dict, norm: str = "points", norm_kw=None) -> tuple:
     """One row of the points file as the ``(t, y, band, err)`` window the tokenizer takes: times from the
     window start, ``y = -mag`` standardised with the statistics of these points only."""
     t = (np.asarray(row["mjd"], dtype=np.float64) - float(row["window_start"])).astype(np.float32)
@@ -238,7 +238,7 @@ def frame_of(row: dict, norm: str = "points") -> tuple:
     band = np.array([PC_BANDS.index(b) for b in row["band"]], dtype=np.int64)
     rec = Record(t, y, err, band, 0, float(row["period_true"]))
     if norm == "points":
-        rec = normalize(rec)
+        rec = normalize(rec, **(norm_kw or {}))
     elif norm == "pooled":
         rec = pooled_normalize(rec)
     else:
@@ -360,7 +360,7 @@ def model_candidates(ckpt, rows: list[dict], k: int = 10, min_sep: float = 0.005
     first = True
     for lo in range(0, len(order), batch_size):
         ids = order[lo : lo + batch_size]
-        tokens = spec.tokens([frame_of(rows[i], norm) for i in ids]).to(dev)
+        tokens = spec.tokens([frame_of(rows[i], norm, norm_kwargs(meta.args)) for i in ids]).to(dev)
         base = torch.tensor([row_baseline(rows[i]) for i in ids], dtype=torch.float64, device=dev)
         if keep_tokens is not None:
             for j, i in enumerate(ids):

@@ -1,0 +1,9 @@
+# enc_le3a: enc_le3 with the scaling that keeps the amplitude (--norm asinh). Nothing else differs.
+# The standard scaling sets every band of a star to scatter 1, so the amplitude is gone and the model can
+# only get it back through the error. Here only the median of a band is removed:
+# asinh((y - median) / 0.05 mag). A faint change and a strong one no longer look the same.
+# The pair enc_le3 / enc_le3a says what the amplitude is worth. The error is still an input here.
+extends = "enc_le3.toml"
+
+[data]
+norm = "asinh"

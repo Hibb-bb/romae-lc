@@ -40,7 +40,7 @@ import numpy as np
 import torch
 
 from experiments.checkpoint import load_encoder
-from experiments.data import survey_list
+from experiments.data import norm_kwargs, survey_list
 from experiments.eval.common_eval import run_name, spectral_layers
 from experiments.eval.period_windows import (OUT_DIR, _sync, candidates_schema, points_id, points_schema, read_parquet, row_baseline,
                                              survey_tag, top_peaks, write_parquet)  # fmt: skip
@@ -69,25 +69,26 @@ def whole_row(rec: Record) -> dict:
     )  # fmt: skip
 
 
-def star_frames(row: dict, cfg: FrameConfig, stride: float, seed: int, index: int, windows=None) -> list[tuple]:
+def star_frames(row: dict, cfg: FrameConfig, stride: float, seed: int, index: int, windows=None, norm_kw=None) -> list[tuple]:
     """The windows of one star as the tokenizer takes them. The star is standardised on all its points.
     Windows with fewer than ``min_tokens`` points are left out; a star without any such window keeps its
     fullest one.
 
     ``windows``: window lengths in days. The star is cut at every length that its time span can host (and
-    always at ``cfg.window``), and all these windows are returned together. None = only ``cfg.window``."""
+    always at ``cfg.window``), and all these windows are returned together. None = only ``cfg.window``.
+    ``norm_kw``: the scaling the checkpoint was trained with (:func:`experiments.data.norm_kwargs`)."""
     if windows:
         span = float(max(row["mjd"]) - min(row["mjd"])) if len(row["mjd"]) else 0.0
         lengths = sorted({float(cfg.window)} | {float(w) for w in windows if w <= span})
         out = []
         for w in lengths:
-            out += star_frames(row, dataclasses.replace(cfg, window=w, windows=None), stride, seed, index)
+            out += star_frames(row, dataclasses.replace(cfg, window=w, windows=None), stride, seed, index, norm_kw=norm_kw)
         return out
     t = (np.asarray(row["mjd"], dtype=np.float64) - float(row["window_start"])).astype(np.float32)
     y = (-np.asarray(row["mag"], dtype=np.float64)).astype(np.float32)
     err = np.asarray(row["mag_err"], dtype=np.float64).astype(np.float32)
     band = np.array([PC_BANDS.index(b) for b in row["band"]], dtype=np.int64)
-    rec = normalize(Record(t, y, err, band, 0, float(row["period_true"])))
+    rec = normalize(Record(t, y, err, band, 0, float(row["period_true"])), **(norm_kw or {}))
     _, frames, n_tokens = object_windows(rec, cfg, stride, cfg.max_tokens, seed, index)  # the checkpoint's own window settings
     n_tokens = np.asarray(n_tokens)
     keep = np.flatnonzero(n_tokens >= cfg.min_tokens)
@@ -122,6 +123,7 @@ def model_whole(ckpt, rows: list[dict], stride: float, k: int, min_sep: float, m
     enc, meta = load_encoder(ckpt, dev)
     spec, cfg = meta.spec, meta.cfg
     windows = (cfg.windows if windows is None else [w for w in windows if w > 0]) or None
+    norm_kw = norm_kwargs(meta.args)
     if not spectral_layers(enc):
         raise ValueError(f"{ckpt} has no spectral layer")
     name = run_name(ckpt)
@@ -134,7 +136,7 @@ def model_whole(ckpt, rows: list[dict], stride: float, k: int, min_sep: float, m
             t0 = time.perf_counter()
             frames, owner = [], []
             for j, row in enumerate(part):
-                f = star_frames(row, cfg, stride, seed, lo + j, windows)
+                f = star_frames(row, cfg, stride, seed, lo + j, windows, norm_kw)
                 frames.extend(f)
                 owner.extend([j] * len(f))
             logits = []

@@ -411,7 +411,7 @@ def build_loaders(args, data, cfg, spec, extra=()):
         w = loader.star_weights
         is_extra = np.asarray(loader.dataset.indices) >= n_main
         if args.class_balance > 1:  # the share of the draws per class, before and after
-            lab = np.asarray([str(loader.dataset.records[i].meta.get("superclass_str", "?")) for i in loader.dataset.indices], dtype=object)
+            lab = np.asarray([str(r.meta.get("superclass_str", "?")) for r in loader.dataset.records], dtype=object)
             parts = [f"{c} {(lab == c).mean():.1%} -> {w[lab == c].sum() / w.sum():.1%}" for c in sorted(set(lab), key=lambda c: -(lab == c).sum())]
             print(f"class balance cap {args.class_balance:g}: share of the stars -> share of the draws: " + ", ".join(parts))
         print(f"weighted draws (period balance cap {args.period_balance:g}, {int(is_extra.sum())} extra stars with "

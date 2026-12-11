@@ -494,8 +494,16 @@ def load_pc(
     return records
 
 
-def normalize(record: Record, mode: str = "band", eps: float = 1e-6, ref_days: float | None = None, ref_min: int = 8) -> Record:
+def normalize(record: Record, mode: str = "band", eps: float = 1e-6, ref_days: float | None = None, ref_min: int = 8,
+              scale: str = "mad", soft: float = 0.05) -> Record:  # fmt: skip
     """Robust standardisation ``(y - median) / (1.4826 * MAD)``.
+
+    ``scale="asinh"``: the median is removed but the size of the star's change is kept:
+    ``asinh((y - median) / soft)``, with ``soft`` in the units of ``y`` (magnitudes for the PC sets; 0.05
+    is about the size of the noise). Near 0 this is ``(y - median) / soft``, far from 0 it grows like a
+    logarithm, so a 3 mag star (4.8) does not drown a 0.02 mag star (0.4), and the amplitude can still be
+    read from the values. ``err`` goes through the slope of the curve at the point:
+    ``err / (soft * sqrt(1 + ((y - median) / soft) ** 2))``.
 
     A group whose MAD is at most ``eps`` (more than half of its fluxes
     identical, e.g. quantised or saturated data) falls back to the standard
@@ -524,6 +532,10 @@ def normalize(record: Record, mode: str = "band", eps: float = 1e-6, ref_days: f
     """
     if mode not in ("band", "object"):
         raise ValueError(f"mode must be 'band' or 'object', got {mode!r}")
+    if scale not in ("mad", "asinh"):
+        raise ValueError(f"scale must be 'mad' or 'asinh', got {scale!r}")
+    if scale == "asinh" and not soft > 0:
+        raise ValueError(f"soft must be positive, got {soft!r}")
     y, err = record.y.astype(np.float32), record.err.astype(np.float32)
     t = np.asarray(record.t, dtype=np.float64)
     t0 = float(t.min()) if t.size else 0.0
@@ -541,13 +553,18 @@ def normalize(record: Record, mode: str = "band", eps: float = 1e-6, ref_days: f
         else:
             yr = yg
         med = np.median(yr)
-        scale = 1.4826 * float(np.median(np.abs(yr - med)))
-        if scale <= eps:
-            scale = float(yr.std())
-        if scale <= eps:
-            scale = 1.0
-        y[g] = (yg - med) / scale
-        err[g] = err[g] / scale
+        if scale == "asinh":
+            x = (yg - med) / soft
+            y[g] = np.arcsinh(x)
+            err[g] = err[g] / (soft * np.sqrt(1.0 + x * x))
+            continue
+        width = 1.4826 * float(np.median(np.abs(yr - med)))
+        if width <= eps:
+            width = float(yr.std())
+        if width <= eps:
+            width = 1.0
+        y[g] = (yg - med) / width
+        err[g] = err[g] / width
     return replace(record, y=y, err=err)
 
 
