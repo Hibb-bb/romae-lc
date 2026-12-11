@@ -1,0 +1,21 @@
+# enc_le4: enc_le3 with the target of a point made from that point ALONE. Nothing else differs.
+# enc_le3 failed: by step 2,600 its targets were the time of the point (straight-line read of the time 0.89,
+# of the brightness 0.08), and the predictor, which is told the time, copied it (pred_r2 0.985).
+# The reason: the target point was encoded together with the other points of the window, so the encoder
+# knew when the point was taken. The rule: the target must be encoded without seeing what the predictor is told.
+# Here the target of a point is the encoder's output on the point by itself: its own sequence, its time set
+# to the window's start, its error at 0. So the target can hold the brightness and the band, and not the time.
+# One encoder, no separate target network. target_err goes back to "log": the pass over the global views
+# without the error is not needed (the lone-point pass has no error).
+# target_norm: the lone-point targets are set to mean 0 and spread 1 over the batch, as in enc_ln3. Without
+# it the targets shrank to 0 (short run of 12-11: SIGReg stuck at 2.01, pred_r2 below 0 for 4,000 steps):
+# the prediction loss falls with the size of the targets, and SIGReg at 0.05 did not stop it.
+# Watch: lejepa_target_time_r2 must stay near 0, lejepa_target_mag_r2 high, lejepa_pred_r2 rising slowly.
+# lejepa_target_band_r2: the band can be read from a lone point, and the predictor is told it. High with a low
+# brightness read = the band shortcut.
+extends = "enc_le3.toml"
+
+[jepa]
+target_alone = true
+target_norm = true
+target_err = "log"

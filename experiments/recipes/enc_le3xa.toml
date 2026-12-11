@@ -1,0 +1,8 @@
+# enc_le3xa: enc_le3x (no error) with the scaling that keeps the amplitude (--norm asinh). Nothing else differs.
+# The model sees the brightness only, and the brightness keeps its amplitude: asinh((y - median) / 0.05 mag).
+# This is the fair test of "the error is not needed". In enc_le3x the standard scaling removes the amplitude
+# and nothing brings it back. Here the amplitude is in the brightness itself.
+extends = "enc_le3x.toml"
+
+[data]
+norm = "asinh"

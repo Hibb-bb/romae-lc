@@ -74,3 +74,17 @@ def test_le3a_recipe_differs_in_the_scaling_only():
 
     a, b = (read_recipe(f"experiments/recipes/{n}.toml") for n in ("enc_le3a", "enc_le3"))
     assert {k for k in set(a) | set(b) if a.get(k) != b.get(k)} == {"norm"} and a["norm"] == "asinh"
+
+
+def test_le3xa_recipe_is_le3x_with_the_scaling():
+    from experiments.recipe import read_recipe
+
+    a, b = (read_recipe(f"experiments/recipes/{n}.toml") for n in ("enc_le3xa", "enc_le3x"))
+    assert {k for k in set(a) | set(b) if a.get(k) != b.get(k)} == {"norm"} and a["norm"] == "asinh" and a["err_input"] == "zero"
+
+
+def test_le3xa_recipe_is_le3x_with_the_scaling():
+    from experiments.recipe import read_recipe
+
+    a, b = (read_recipe(f"experiments/recipes/{n}.toml") for n in ("enc_le3xa", "enc_le3x"))
+    assert {k for k in set(a) | set(b) if a.get(k) != b.get(k)} == {"norm"} and a["norm"] == "asinh" and a["err_input"] == "zero"

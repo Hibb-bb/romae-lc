@@ -405,7 +405,7 @@ def test_option_off_gives_the_numbers_of_the_old_code(toy, lts1_run):
                 (a, sa), (b, sb) = (outs[0], outs[1]), (outs[2], outs[3])
                 assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and torch.equal(sa, sb)  # bit for bit, the same random draws
                 assert (a[2] is None and b[2] is None) or torch.equal(a[2], b[2])
-                new = {k: v for k, v in b[3].items() if k not in ("target_within", "target_mag_r2", "target_time_r2")}  # a number that was added later, for the log only
+                new = {k: v for k, v in b[3].items() if k not in ("target_within", "target_mag_r2", "target_time_r2", "target_band_r2")}  # a number that was added later, for the log only
                 assert a[3] == new and list(a[3]) == list(new) and "tied_std" not in b[3] and 0.0 <= b[3]["target_within"] <= 1.0
                 if run is not None:
                     assert torch.equal(a[4]["inv"], b[4]["inv"]) and torch.equal(a[4]["sig"], b[4]["sig"]) and a[4]["stats"] == b[4]["stats"]
@@ -428,7 +428,7 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False)
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False)
 
 
 def test_target_tied_needs_no_ema(capsys):
@@ -997,5 +997,58 @@ def test_le3_trains_and_keeps_the_setting(le3_run):
 def test_le3_options_need_the_no_ema_form():
     kw = dict(decoder=dict(d_model=16, nhead=2, depth=1), encoder=dict(d_model=16, nhead=2, depth=1), n_channels=4, n_axes=2, proj_dim=4)
     for bad in (dict(sig_group="window"), dict(pred_hidden=True), dict(no_ema=True, target_tied=True, pred_hidden=True)):
+        with pytest.raises((ValueError, TypeError)):
+            TokenJEPA(**kw, **bad)
+
+
+def test_le4_recipe():
+    from experiments.recipe import read_recipe
+
+    le4, le3 = (read_recipe(f"experiments/recipes/{n}.toml") for n in ("enc_le4", "enc_le3"))
+    assert {k for k in set(le4) | set(le3) if le4.get(k) != le3.get(k)} == {"target_alone", "target_err", "target_norm"}
+    assert le4["target_alone"] is True and le4["target_err"] == "log"
+
+
+@pytest.fixture(scope="module")
+def le4_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("le4") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_le4.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_le4_trains_and_keeps_the_setting(le4_run):
+    enc, _ = load_encoder(str(le4_run / "mae.pt"), "cpu")
+    h = enc.model.jepa_hparams
+    assert h["target_alone"] is True and h["target_norm"] is True and h["sig_group"] == "window" and h["pred_hidden"] is True and "target_err" not in h
+    tr = rows(le4_run, "train")
+    keys = ("loss", "lejepa_pred", "lejepa_sig", "lejepa_target_within", "lejepa_target_mag_r2", "lejepa_target_time_r2", "lejepa_pred_r2", "lejepa_target_band_r2")
+    assert tr and all(torch.isfinite(torch.tensor([r[k] for k in keys])).all() for r in tr)
+
+
+def test_alone_target_reads_the_point_only(le4_run):
+    """The lone-point target does not change with the point's time, its error, or the other points of the window."""
+    enc, _ = load_encoder(str(le4_run / "mae.pt"), "cpu")
+    m = enc.model.eval()
+    C = m.context.projection.in_features if hasattr(m.context.projection, "in_features") else 4
+    A = m.context.rope.n_axes if hasattr(m.context, "rope") and hasattr(m.context.rope, "n_axes") else 2
+    torch.manual_seed(0)
+    v = torch.randn(2, 9, C)
+    p = torch.rand(2, A, 9) * 50 + 1
+    with torch.no_grad():
+        t0 = m.alone_target(v, p)
+        p2 = p.clone(); p2[:, 0] = torch.rand(2, 9) * 500 + 1        # other times
+        v2 = v.clone(); v2[..., 1] = torch.randn(2, 9)               # other errors
+        t1 = m.alone_target(v2, p2)
+        v3 = v.clone(); v3[:, 5:] = torch.randn(2, 4, C)             # other neighbours: points 0..4 must not move
+        t3 = m.alone_target(v3, p)
+        v4 = v.clone(); v4[..., 0] += 1.0                            # another brightness must change the target
+        t4 = m.alone_target(v4, p)
+    assert torch.allclose(t0, t1, atol=1e-5) and torch.allclose(t0[:, :5], t3[:, :5], atol=1e-5)
+    assert (t0 - t4).abs().max() > 1e-4
+
+
+def test_target_alone_needs_encoder_targets():
+    kw = dict(decoder=dict(d_model=16, nhead=2, depth=1), encoder=dict(d_model=16, nhead=2, depth=1), n_channels=4, n_axes=2, proj_dim=4)
+    for bad in (dict(target_alone=True), dict(no_ema=True, target_tied=True, target_alone=True), dict(no_ema=True, target_alone=True, target_err="zero")):
         with pytest.raises((ValueError, TypeError)):
             TokenJEPA(**kw, **bad)
