@@ -44,7 +44,7 @@ from a random seed). So the numbers move a little from run to run. ``--seed`` on
 from __future__ import annotations
 
 import argparse, time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
@@ -280,8 +280,9 @@ def pick_stars(data, split, fit_split, n_stars, n_fit, rng):
     return recs, np.r_[np.ones(len(fit), bool), np.zeros(len(recs) - len(fit), bool)]
 
 
-def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000, n_stars=600, stride=0.25, seed=0, save_npz=None, dev=None):
-    """One checkpoint, one mode. Returns ``(label, scores)``, or None when the checkpoint is not a JEPA."""
+def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000, n_stars=600, stride=0.25, seed=0, save_npz=None, dev=None, window=None):
+    """One checkpoint, one mode. Returns ``(label, scores)``, or None when the checkpoint is not a JEPA.
+    ``window``: a window length in days in place of the checkpoint's (for a run trained on several lengths)."""
     dev = dev or eval_device()
     rng = np.random.default_rng(seed)
     enc, meta = load_encoder(ckpt, dev)
@@ -291,6 +292,8 @@ def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000,
         return None
     model.eval()
     cfg, spec = meta.cfg, meta.spec
+    if window:
+        cfg = replace(cfg, window=float(window), windows=None)
     dargs = data_args_from(meta.args)
     dargs.data = data
     splits = (split,) if fit_split is None else tuple(dict.fromkeys((split, fit_split)))
@@ -299,7 +302,7 @@ def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000,
     ds = window_dataset(split, recs, cfg, stride)
     t0 = time.time()
     Hn, W = collect(model, ds, spec, cfg.window, recs, mode, dev)
-    label = run_name(ckpt) + mode.suffix
+    label = run_name(ckpt) + mode.suffix + (f"_w{int(window)}" if window else "")
     res = score(Hn, W, recs, star_train, label, rng, mode, save_npz)
     res["seconds"] = round(time.time() - t0)
     return label, res
@@ -321,6 +324,7 @@ def main(argv=None):
     ap.add_argument("--harmonics", type=int, default=4)
     ap.add_argument("--gap-share", type=float, default=None, help="gap mode: hide this share of real tokens at random")
     ap.add_argument("--phase-gap", type=float, default=None, help="phase-gap mode: hide a band this many cycles wide (catalogue period)")
+    ap.add_argument("--window", type=float, nargs="+", default=[0.0], help="window lengths in days, one result each (0 = the checkpoint's)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default=None)
     ap.add_argument("--save-npz", default=None)
@@ -328,9 +332,10 @@ def main(argv=None):
     mode = Mode(a.tail, tuple(a.dt), a.gap_share, a.phase_gap, a.min_context, a.harmonics)
     results = {}
     for ck in a.ckpts:
-        r = run(ck, mode, a.data, a.split, a.fit_split, a.n_fit, a.n_stars, a.stride, a.seed, a.save_npz)
-        if r is not None:
-            results[r[0]] = r[1]
+        for w in a.window:
+            r = run(ck, mode, a.data, a.split, a.fit_split, a.n_fit, a.n_stars, a.stride, a.seed, a.save_npz, window=w or None)
+            if r is not None:
+                results[r[0]] = r[1]
     if a.out:
         write_json(a.out, results)
         print("wrote", a.out)
