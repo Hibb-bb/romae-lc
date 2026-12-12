@@ -1,0 +1,18 @@
+# enc_le3s: enc_le3 with the gradient of the prediction loss stopped at the target. Nothing else differs.
+# Why: in enc_le3 and enc_le4 the loss could change the target, and the target turned into what the predictor
+# is told: the time of the point (enc_le3: time read 0.89, brightness read 0.08) and then the band (enc_le4:
+# band read 0.998, brightness read 0.08). Time and band are free to predict, the brightness is not.
+# Here the prediction loss reads the target as a fixed number. It trains the views that predict, not the
+# target. So nothing pushes the brightness out of the target. The target may still hold the time and the
+# band: that does no harm as long as the brightness stays.
+# SIGReg still reads the targets with their gradient, inside every window, so it still keeps their spread.
+# One encoder, no EMA copy, no separate target network.
+# Watch in the log (these faults show late: the band took 18,000 steps in enc_le4):
+# - lejepa_target_mag_r2: must stay high. This is the number that says if it works.
+# - lejepa_target_time_r2, lejepa_target_band_r2: may be above 0, but must not take over.
+# - lejepa_target_within: far from 0 (0 = one code per star).
+# - the forecast in the card: about 0.6 when the target holds the brightness, about 0.2 when it does not.
+extends = "enc_le3.toml"
+
+[jepa]
+target_stop = true
