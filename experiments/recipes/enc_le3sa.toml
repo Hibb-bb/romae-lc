@@ -1,0 +1,6 @@
+# enc_le3sa: enc_le3s with the asinh scaling (the median of a band is removed, the size of the star's
+# change is kept). Nothing else differs. The error stays an input of the views that predict.
+extends = "enc_le3s.toml"
+
+[data]
+norm = "asinh"

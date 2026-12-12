@@ -184,6 +184,7 @@ class TokenJEPA(nn.Module):
         sig_group: str = "batch",
         pred_hidden: bool = False,
         target_alone: bool = False,
+        target_stop: bool = False,
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -286,6 +287,12 @@ class TokenJEPA(nn.Module):
         self.target_alone = bool(target_alone)
         if self.target_alone and (self.target_tied or not self.no_ema or self.proj_dim <= 0 or self.target_err != "log"):
             raise ValueError("target_alone needs the no-EMA form with encoder targets, a projection, and target_err='log'")
+        # target_stop (encoder targets): the prediction loss sends no gradient into the target. The loss can then
+        # not reshape the target into what the predictor is told (the time in enc_le3, the band in enc_le4).
+        # SIGReg still reads the targets with their gradient, so it still keeps their spread. No EMA copy.
+        self.target_stop = bool(target_stop)
+        if self.target_stop and (self.target_tied or not self.no_ema):
+            raise ValueError("target_stop needs the no-EMA form with encoder targets (not the tied target)")
         if self.target_norm:
             self.register_buffer("tied_mean", torch.zeros(self.proj_dim))
             self.register_buffer("tied_var", torch.ones(self.proj_dim))
@@ -306,7 +313,8 @@ class TokenJEPA(nn.Module):
                     **({"target_err": self.target_err} if self.target_err != "log" else {}),
                     **({"sig_group": self.sig_group} if self.sig_group != "batch" else {}),
                     **({"pred_hidden": True} if self.pred_hidden else {}),
-                    **({"target_alone": True} if self.target_alone else {}))
+                    **({"target_alone": True} if self.target_alone else {}),
+                    **({"target_stop": True} if self.target_stop else {}))
 
     @property
     def hparams(self) -> dict:
@@ -695,7 +703,9 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         if model.pred_hidden:  # only the pairs where the predicting view did not keep the point
             kept = keeps[n_glob if predict == "local" else 0:V].gather(2, qo[None].expand(n_pred, -1, -1))
             count = ((~qpad)[None] & ~kept).float()
-        l_pred = (((pred - Tq[None]) ** 2).mean(-1) * count).sum() / count.sum().clamp(min=1)
+        # target_stop: the prediction loss reads the targets without their gradient (SIGReg below keeps it)
+        Tp = Tq.detach() if model.target_stop else Tq
+        l_pred = (((pred - Tp[None]) ** 2).mean(-1) * count).sum() / count.sum().clamp(min=1)
         z_all = torch.cat([zg[~vpg], zl[~vpl]])
         if model.sig_group == "window":  # on the targets, inside every window
             with torch.autocast(pred.device.type, enabled=False):

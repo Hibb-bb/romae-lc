@@ -428,7 +428,7 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False)
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False)
 
 
 def test_target_tied_needs_no_ema(capsys):
@@ -1050,5 +1050,66 @@ def test_alone_target_reads_the_point_only(le4_run):
 def test_target_alone_needs_encoder_targets():
     kw = dict(decoder=dict(d_model=16, nhead=2, depth=1), encoder=dict(d_model=16, nhead=2, depth=1), n_channels=4, n_axes=2, proj_dim=4)
     for bad in (dict(target_alone=True), dict(no_ema=True, target_tied=True, target_alone=True), dict(no_ema=True, target_alone=True, target_err="zero")):
+        with pytest.raises((ValueError, TypeError)):
+            TokenJEPA(**kw, **bad)
+
+
+def test_le3s_recipes():
+    from experiments.recipe import read_recipe
+
+    le3, s, sa = (read_recipe(f"experiments/recipes/{n}.toml") for n in ("enc_le3", "enc_le3s", "enc_le3sa"))
+    assert {k for k in set(s) | set(le3) if s.get(k) != le3.get(k)} == {"target_stop"} and s["target_stop"] is True
+    assert {k for k in set(s) | set(sa) if s.get(k) != sa.get(k)} == {"norm"} and sa["norm"] == "asinh"
+
+
+@pytest.fixture(scope="module")
+def le3s_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("le3s") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_le3s.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_le3s_trains_and_keeps_the_setting(le3s_run):
+    enc, _ = load_encoder(str(le3s_run / "mae.pt"), "cpu")
+    assert enc.model.jepa_hparams["target_stop"] is True and enc.model.target_stop
+    tr = rows(le3s_run, "train")
+    keys = ("loss", "lejepa_pred", "lejepa_sig", "lejepa_target_mag_r2", "lejepa_target_time_r2", "lejepa_pred_r2")
+    assert tr and all(torch.isfinite(torch.tensor([r[k] for k in keys])).all() for r in tr)
+
+
+def test_target_stop_cuts_the_gradient_of_the_prediction_loss(le3s_run):
+    """With target_stop the prediction loss has the same value and another gradient at the encoder (the path
+    through the target is gone). SIGReg has the same value and the same gradient."""
+    from experiments.jepa import forward_views
+
+    enc, _ = load_encoder(str(le3s_run / "mae.pt"), "cpu")
+    stop = enc.model.train()
+    plain = TokenJEPA(**stop.hparams, decoder=stop.dec_cfg, mask_ratio=stop.mask_ratio, **{k: v for k, v in stop.jepa_hparams.items() if k != "target_stop"})
+    plain.load_state_dict(stop.state_dict())
+    plain.train()
+    for m in (plain, stop):  # load_encoder freezes the model
+        m.requires_grad_(True)
+    C = stop.context.projection.in_features if hasattr(stop.context.projection, "in_features") else 4
+    torch.manual_seed(0)
+    v = torch.randn(3, 40, C)
+    p = torch.rand(3, 2, 40) * 200 + 1
+    p[:, 0] = p[:, 0].sort(-1).values
+    pad = torch.zeros(3, 40, dtype=torch.bool)
+    res = []
+    for m in (plain, stop):
+        torch.manual_seed(1)
+        l_pred, l_sig = forward_views(m, v, p, pad, n_glob=2, n_loc=2, keep=0.5, local_span=(50.0, 150.0), band_drop=0.0, window=250.0)[:2]
+        ps = [q for q in m.context.parameters() if q.requires_grad]
+        flat = lambda g: torch.cat([torch.zeros_like(q).flatten() if x is None else x.flatten() for x, q in zip(g, ps)])
+        res.append((float(l_pred.detach()), flat(torch.autograd.grad(l_pred, ps, allow_unused=True, retain_graph=True)),
+                    float(l_sig.detach()), flat(torch.autograd.grad(l_sig, ps, allow_unused=True))))
+    assert abs(res[0][0] - res[1][0]) < 1e-6 and abs(res[0][2] - res[1][2]) < 1e-6
+    assert not torch.allclose(res[0][1], res[1][1], atol=1e-7)
+    assert torch.allclose(res[0][3], res[1][3], atol=1e-6) and res[1][3].abs().max() > 0
+
+
+def test_target_stop_needs_encoder_targets():
+    kw = dict(decoder=dict(d_model=16, nhead=2, depth=1), encoder=dict(d_model=16, nhead=2, depth=1), n_channels=4, n_axes=2, proj_dim=4)
+    for bad in (dict(target_stop=True), dict(no_ema=True, target_tied=True, target_stop=True)):
         with pytest.raises((ValueError, TypeError)):
             TokenJEPA(**kw, **bad)
