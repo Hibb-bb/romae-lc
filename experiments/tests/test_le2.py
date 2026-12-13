@@ -180,7 +180,7 @@ def test_thin_views_only_feed_the_star_term(toy, monkeypatch):
         assert torch.equal(plain[0], thin[0]) and seen["decode"] == [8, 8, 8, 8]  # 2 global and 2 local views of 4 stars, twice
         assert torch.equal(seen["sig"][0], seen["sig"][1])
         drop = ("view_tokens_thin", "sig_n")  # sig_n follows the random directions of SIGReg, which the thin views shift
-            assert {k: v for k, v in thin[3].items() if k not in drop} == {k: v for k, v in plain[3].items() if k not in drop}
+        assert {k: v for k, v in thin[3].items() if k not in drop} == {k: v for k, v in plain[3].items() if k not in drop}
         assert 8 <= thin[3]["view_tokens_thin"] < plain[3]["view_tokens_global"]
         # the star-level side has three more views; the first four are the same vectors
         assert seen["star"][0].shape[0] == 4 and seen["star"][1].shape[0] == 7
