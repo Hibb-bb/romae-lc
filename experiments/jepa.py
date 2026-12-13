@@ -79,7 +79,7 @@ def sigreg(z: torch.Tensor, num_slices: int = 64, t_max: float = 3.0, n_t: int =
 
 
 def sigreg_windows(z: torch.Tensor, pad: torch.Tensor, num_slices: int = 64, t_max: float = 3.0, n_t: int = 17,
-                   min_points: int = 8, chunk: int = 64) -> torch.Tensor:
+                   min_points: int = 8, chunk: int = 64, official: bool = False):
     """SIGReg inside every window: the statistic of :func:`sigreg` over the real points of ONE window
     (``z [b, n, d]``, ``pad [b, n]`` True at padding), then the mean over the windows.
 
@@ -88,13 +88,16 @@ def sigreg_windows(z: torch.Tensor, pad: torch.Tensor, num_slices: int = 64, t_m
     itself, so what is the same for all points of a window (which star it is) cannot carry any of it.
     A window is one star's row of the batch. Windows with fewer than ``min_points`` real points are left out.
     The directions are the same for every window of a call. With ``d = 1`` every direction is +1 or -1 and
-    gives the same value, so one direction is used. The scale (x 10) is that of :func:`sigreg`."""
+    gives the same value, so one direction is used. The scale (x 10) is that of :func:`sigreg`.
+
+    ``official=True`` returns ``(loss, value)``: ``value`` (a float, no gradient) is the same statistic in the
+    units of the official LeJEPA code (:func:`official_units`), the mean over the windows. No new random draw."""
     b, n, d = z.shape
     real = (~pad).to(z.dtype)
     cnt = real.sum(1)
     use = cnt >= min_points
     if not use.any():
-        return z.sum() * 0.0
+        return (z.sum() * 0.0, 0.0) if official else z.sum() * 0.0
     if d == 1:
         A = torch.ones(1, 1, device=z.device, dtype=z.dtype)
     else:
@@ -111,7 +114,20 @@ def sigreg_windows(z: torch.Tensor, pad: torch.Tensor, num_slices: int = 64, t_m
         re, im = (x.cos() * m).sum(1) / denom, (x.sin() * m).sum(1) / denom  # [b, S, n_t]
         total = total + torch.trapezoid(((re - target) ** 2 + im ** 2) * w, tt, dim=-1).sum(-1)
     per_window = total / A.shape[1] * 10
-    return (per_window * use).sum() / use.sum()
+    loss = (per_window * use).sum() / use.sum()
+    if not official:
+        return loss
+    with torch.no_grad():
+        return loss, float((official_units(per_window, cnt) * use).sum() / use.sum())
+
+
+def official_units(value, n):
+    """A SIGReg value of this file in the units of the official LeJEPA code (rbalestr-lab/lejepa,
+    ``EppsPulley.forward``), for ``n`` points. That code returns ``N x integral`` with the integral over
+    both signs of t (twice the one over t >= 0); this file returns ``10 x`` the integral over t >= 0. So the
+    official value is ``value x n / 5``. It does not go to 0 for Gaussian points: a finite sample leaves a
+    floor of the order of 1, which is why the official value "should stay close to 1" after training."""
+    return value * n / 5.0
 
 
 def read_within(x: torch.Tensor, y: torch.Tensor, pad: torch.Tensor) -> float:
@@ -705,9 +721,10 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         with torch.autocast(pred.device.type, enabled=False):
             l_pred = (((pred - Tq[None]) ** 2).mean(-1) * count).sum() / count.sum().clamp(min=1)
             if model.sig_group == "window":
-                l_sig = sigreg_windows(T, pad, num_slices=model.sig_slices)
+                l_sig, sig_n = sigreg_windows(T, pad, num_slices=model.sig_slices, official=True)
             else:
                 l_sig = sigreg(z_all, num_slices=model.sig_slices, max_n=sig_max_n)
+                sig_n = float(official_units(l_sig.detach(), min(z_all.shape[0], sig_max_n)))
     else:
         count = w[None].expand(n_pred, -1, -1)
         if model.pred_hidden:  # only the pairs where the predicting view did not keep the point
@@ -719,12 +736,14 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         z_all = torch.cat([zg[~vpg], zl[~vpl]])
         if model.sig_group == "window":  # on the targets, inside every window
             with torch.autocast(pred.device.type, enabled=False):
-                l_sig = sigreg_windows(T.float(), pad | ~has_t, num_slices=model.sig_slices)
+                l_sig, sig_n = sigreg_windows(T.float(), pad | ~has_t, num_slices=model.sig_slices, official=True)
         else:
             l_sig = sigreg(z_all.float(), num_slices=model.sig_slices, max_n=sig_max_n)
+            sig_n = float(official_units(l_sig.detach(), min(z_all.shape[0], sig_max_n)))
     with torch.no_grad():
         stats = dict(view_tokens_global=float((~vpg).sum(1).float().mean()), view_tokens_local=float((~vpl).sum(1).float().mean()), target_share=float(has_t.sum() / (~pad).sum()),
                      **({} if tied else {"z_std": float(z_all.std(0).mean())}), pred_std=float(pred[:, w > 0].std(1).mean()))
+        stats["sig_n"] = sig_n  # SIGReg in the units of the official LeJEPA code (about 1 for Gaussian points)
         if not tied:  # 0 = one code per window (the shortcut), 1 = the targets differ from point to point
             stats["target_within"] = within_share(T, pad | ~has_t)
             # what a straight-line read of the target gives, inside a window (the window's mean taken off both

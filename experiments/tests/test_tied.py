@@ -405,7 +405,7 @@ def test_option_off_gives_the_numbers_of_the_old_code(toy, lts1_run):
                 (a, sa), (b, sb) = (outs[0], outs[1]), (outs[2], outs[3])
                 assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and torch.equal(sa, sb)  # bit for bit, the same random draws
                 assert (a[2] is None and b[2] is None) or torch.equal(a[2], b[2])
-                new = {k: v for k, v in b[3].items() if k not in ("target_within", "target_mag_r2", "target_time_r2", "target_band_r2")}  # a number that was added later, for the log only
+                new = {k: v for k, v in b[3].items() if k not in ("target_within", "target_mag_r2", "target_time_r2", "target_band_r2", "sig_n")}  # a number that was added later, for the log only
                 assert a[3] == new and list(a[3]) == list(new) and "tied_std" not in b[3] and 0.0 <= b[3]["target_within"] <= 1.0
                 if run is not None:
                     assert torch.equal(a[4]["inv"], b[4]["inv"]) and torch.equal(a[4]["sig"], b[4]["sig"]) and a[4]["stats"] == b[4]["stats"]
@@ -1160,3 +1160,29 @@ def test_embed_target_reads_the_magnitude_only_and_shares_the_weights(ln4_run):
     m.requires_grad_(True)
     g = torch.autograd.grad(m.tied_target(v).sum(), m.context.projection.weight)[0]
     assert g[:, 0].abs().max() > 0 and g[:, 1:].abs().max() == 0
+
+
+def test_sigreg_in_official_units():
+    """The log number sig_n: the value of this file x n / 5, with no new random draw, and about 1 for Gaussian points."""
+    torch.manual_seed(0)
+    z = torch.randn(6, 200, 8)
+    pad = torch.zeros(6, 200, dtype=torch.bool)
+    pad[0, 150:] = True
+    torch.manual_seed(1)
+    plain = jepa.sigreg_windows(z, pad, num_slices=64)
+    state = torch.get_rng_state()
+    torch.manual_seed(1)
+    loss, off = jepa.sigreg_windows(z, pad, num_slices=64, official=True)
+    assert torch.equal(plain, loss) and torch.equal(state, torch.get_rng_state())
+    assert 0.3 < off < 3.0  # Gaussian points: the floor of a finite sample, of the order of 1
+    one = jepa.sigreg_windows(z[1:2], pad[1:2], num_slices=64, official=True)
+    assert abs(one[1] - float(one[0]) * 200 / 5) < 1e-4
+    flat = jepa.sigreg_windows(torch.zeros(2, 200, 8), pad[:2], num_slices=64, official=True)[1]
+    assert flat > 20 * off  # one code for every point of a window: far from 1
+
+
+def test_ln4ka_recipe():
+    from experiments.recipe import read_recipe
+
+    a, b = (read_recipe(f"experiments/recipes/{n}.toml") for n in ("enc_ln4ka", "enc_ln4k"))
+    assert {k for k in set(a) | set(b) if a.get(k) != b.get(k)} == {"norm"} and a["norm"] == "asinh"

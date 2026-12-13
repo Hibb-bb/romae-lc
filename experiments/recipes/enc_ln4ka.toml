@@ -1,0 +1,11 @@
+# enc_ln4ka: enc_ln4k with the asinh scaling. Nothing else differs.
+# The standard scaling divides every band by the star's own scatter, so the size of the change is gone: a
+# star that varies by 0.02 mag and one that varies by 1 mag look the same, and the noise of a constant star
+# is blown up to size 1. Here only the median of a band is removed: asinh((y - median) / 0.05 mag).
+# The error stays an input. The pair enc_ln4k / enc_ln4ka decides the scaling of the base recipe.
+# In enc_le3sa (a failed recipe for another reason) this scaling kept the brightness in the target much
+# longer than the standard one, so the amplitude gives the model real signal.
+extends = "enc_ln4k.toml"
+
+[data]
+norm = "asinh"
