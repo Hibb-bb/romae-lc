@@ -1,0 +1,15 @@
+# enc_ln4: enc_ln3 without the separate target network. Nothing else differs.
+# In enc_ln3 the target of a point comes from a small network of its own (three layers on the brightness).
+# Here it comes from the model itself, as in LeNEPA (arXiv 2607.00958): the model predicts its own input token.
+# - The point's brightness alone goes through the encoder's input layer (the value projection): the error is
+#   set to 0, and there is no time and no band. No transformer block.
+# - Then through the same projection head as the prediction.
+# - target_norm stays: the targets are set to mean 0 and spread 1, so the loss cannot shrink them.
+# The rule holds: the target sees nothing that the predictor is told (time, band), so it cannot turn into
+# them (enc_le3, enc_le4). The target holds the same information as in enc_ln3: one brightness.
+# So the same scores as enc_ln3 are expected. The gain is the design: one model, no side network.
+# Watch: lejepa_pred_r2 as in enc_ln3 (0.74 at step 4,000), the forecast in the card (about 0.6).
+extends = "enc_ln3.toml"
+
+[jepa]
+target_input = "embed"

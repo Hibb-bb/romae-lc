@@ -1113,3 +1113,50 @@ def test_target_stop_needs_encoder_targets():
     for bad in (dict(target_stop=True), dict(no_ema=True, target_tied=True, target_stop=True)):
         with pytest.raises((ValueError, TypeError)):
             TokenJEPA(**kw, **bad)
+
+
+# ------------------------------------------------------------------------ the target from the model's own input layer
+
+
+def test_ln4_recipes():
+    from experiments.recipe import read_recipe
+
+    for new, old in (("enc_ln4", "enc_ln3"), ("enc_ln4k", "enc_ln3k")):
+        a, b = (read_recipe(f"experiments/recipes/{n}.toml") for n in (new, old))
+        assert {k for k in set(a) | set(b) if a.get(k) != b.get(k)} == {"target_input"} and a["target_input"] == "embed"
+
+
+@pytest.fixture(scope="module")
+def ln4_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("ln4") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_ln4.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_ln4_trains_and_has_no_target_network(ln4_run):
+    enc, _ = load_encoder(str(ln4_run / "mae.pt"), "cpu")
+    m = enc.model
+    assert m.jepa_hparams["target_input"] == "embed" and m.tied is None and not any(k.startswith("tied.") for k in m.state_dict())
+    tr = rows(ln4_run, "train")
+    keys = ("loss", "lejepa_pred", "lejepa_sig", "lejepa_tied_within", "lejepa_pred_r2")
+    assert tr and all(torch.isfinite(torch.tensor([r[k] for k in keys])).all() for r in tr)
+
+
+def test_embed_target_reads_the_magnitude_only_and_shares_the_weights(ln4_run):
+    """The target is the input layer on the magnitude alone, then the head of the prediction: it does not change
+    with the other channels, it changes with the magnitude, and its gradient reaches the input layer."""
+    enc, _ = load_encoder(str(ln4_run / "mae.pt"), "cpu")
+    m = enc.model.eval()
+    C = m.context.projection.in_features
+    torch.manual_seed(0)
+    v = torch.randn(2, 9, C)
+    v2 = v.clone(); v2[..., 1:] = torch.randn(2, 9, C - 1)
+    v3 = v.clone(); v3[..., 0] += 1.0
+    with torch.no_grad():
+        t0, t1, t3 = m.tied_target(v), m.tied_target(v2), m.tied_target(v3)
+        only = torch.zeros_like(v); only[..., 0] = v[..., 0]
+        want = m._standardise(m.proj(m.context.projection(only)), None)
+    assert torch.allclose(t0, t1, atol=1e-6) and (t0 - t3).abs().max() > 1e-4 and torch.allclose(t0, want, atol=1e-6)
+    m.requires_grad_(True)
+    g = torch.autograd.grad(m.tied_target(v).sum(), m.context.projection.weight)[0]
+    assert g[:, 0].abs().max() > 0 and g[:, 1:].abs().max() == 0

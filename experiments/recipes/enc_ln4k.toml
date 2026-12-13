@@ -1,0 +1,6 @@
+# enc_ln4k: enc_ln3k (class-balanced draws, cap 20) with the target from the model's own input layer, as in
+# enc_ln4. Nothing else differs from enc_ln3k.
+extends = "enc_ln3k.toml"
+
+[jepa]
+target_input = "embed"
