@@ -242,13 +242,18 @@ class TokenJEPA(nn.Module):
         # target_input: what ``tied`` reads. "values": the whole value row. "mag": only channel 0, the magnitude,
         # so the error channel (almost constant inside a star) cannot be in the target.
         self.target_input = str(target_input)
-        if self.target_input not in ("values", "mag"):
-            raise ValueError(f"target_input must be 'values' or 'mag', got {target_input!r}")
+        # "embed": no target network at all. The target of a point is the model's own input layer (the value
+        # projection) on the point's magnitude, with every other channel at 0 and no time and no band, and then
+        # the same projection head as the prediction (``proj``). The form of LeNEPA: the model predicts its own
+        # input token. ``tied`` is not built.
+        self.target_input = str(target_input)
+        if self.target_input not in ("values", "mag", "embed"):
+            raise ValueError(f"target_input must be 'values', 'mag' or 'embed', got {target_input!r}")
         if self.target_input != "values" and not self.target_tied:
-            raise ValueError("target_input='mag' needs the tied target (target_tied=True)")
+            raise ValueError("target_input='mag' or 'embed' needs the tied target (target_tied=True)")
         tied_in = 1 if self.target_input == "mag" else int(n_channels)
         self.tied = nn.Sequential(nn.Linear(tied_in, proj_hidden), nn.GELU(), nn.Linear(proj_hidden, proj_hidden), nn.GELU(),
-                                  nn.Linear(proj_hidden, self.proj_dim)) if self.target_tied else None  # fmt: skip
+                                  nn.Linear(proj_hidden, self.proj_dim)) if self.target_tied and self.target_input != "embed" else None  # fmt: skip
         # target_norm: the output of ``tied`` is standardised (mean 0, std 1 per dimension) with the statistics
         # of the real points of the batch, as in batch norm without weights. Running statistics serve outside
         # training. So the prediction loss cannot shrink the targets to one point. SIGReg alone did not stop
@@ -441,6 +446,11 @@ class TokenJEPA(nn.Module):
         With ``target_norm`` the result is standardised. In training, when ``pad`` (True at padding, the
         shape of ``values`` without its last axis) is given, the mean and variance are those of the real
         points of this call, and the running statistics are updated. Otherwise the running statistics are used."""
+        if self.target_input == "embed":  # the input layer on the magnitude alone, then the shared projection head
+            with torch.autocast(values.device.type, enabled=False):
+                v = torch.zeros_like(values, dtype=torch.float32)
+                v[..., 0] = values[..., 0].float()
+                return self._standardise(self.proj(self.context.projection(v)).float(), pad)
         if self.target_input == "mag":
             values = values[..., :1]
         with torch.autocast(values.device.type, enabled=False):

@@ -231,9 +231,10 @@ def add_train_args(parser) -> None:
     g.add_argument("--target-tied", action="store_true",
                    help="--jepa-no-ema: the target of a point is a small network on the point's own values (magnitude, error), not an encoder output. "
                         "SIGReg is on these targets, and the prediction loss counts only the points the predicting view did not keep")
-    g.add_argument("--target-input", choices=["values", "mag"], default="values",
+    g.add_argument("--target-input", choices=["values", "mag", "embed"], default="values",
                    help="--target-tied: what the target network reads. values: the whole value row (magnitude, error). "
-                        "mag: only the magnitude, so the error (almost the same for every point of a star) cannot be in the target")
+                        "mag: only the magnitude, so the error (almost the same for every point of a star) cannot be in the target. "
+                        "embed: no target network: the model's own input layer on the magnitude alone, then the projection head of the prediction")
     g.add_argument("--target-norm", action="store_true",
                    help="--target-tied: standardise the targets (mean 0, std 1) with the statistics of the batch, so the prediction loss cannot shrink them to one point")
     g.add_argument("--sig-group", choices=["batch", "window"], default="batch",
