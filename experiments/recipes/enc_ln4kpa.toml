@@ -1,0 +1,7 @@
+# enc_ln4kpa: enc_ln4kp with the asinh scaling. Nothing else differs.
+# The pair that should fit together: asinh keeps the amplitude of a star, and SIGReg over the batch does not
+# ask every star for spread 1 (SIGReg inside a window does, so in enc_ln4ka the two work against each other).
+extends = "enc_ln4kp.toml"
+
+[data]
+norm = "asinh"

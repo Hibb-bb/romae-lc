@@ -1186,3 +1186,30 @@ def test_ln4ka_recipe():
 
     a, b = (read_recipe(f"experiments/recipes/{n}.toml") for n in ("enc_ln4ka", "enc_ln4k"))
     assert {k for k in set(a) | set(b) if a.get(k) != b.get(k)} == {"norm"} and a["norm"] == "asinh"
+
+
+def test_ln4kp_recipes():
+    from experiments.recipe import read_recipe
+
+    k, ka, p, pa = (read_recipe(f"experiments/recipes/{n}.toml") for n in ("enc_ln4k", "enc_ln4ka", "enc_ln4kp", "enc_ln4kpa"))
+    diff = lambda a, b: {x for x in set(a) | set(b) if a.get(x) != b.get(x)}  # noqa: E731
+    assert diff(p, k) == {"sig_group"} and p["sig_group"] == "batch" and k["sig_group"] == "window"
+    assert diff(pa, p) == {"norm"} and pa["norm"] == "asinh"
+    assert diff(pa, ka) == {"sig_group"}
+
+
+@pytest.fixture(scope="module")
+def ln4kp_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("ln4kp") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_ln4kpa.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_ln4kpa_trains_with_batch_sigreg_and_the_embed_target(ln4kp_run):
+    enc, meta = load_encoder(str(ln4kp_run / "mae.pt"), "cpu")
+    m = enc.model
+    assert m.jepa_hparams["target_input"] == "embed" and m.tied is None and m.jepa_hparams.get("sig_group", "batch") == "batch"
+    assert meta.args["norm"] == "asinh"
+    tr = rows(ln4kp_run, "train")
+    keys = ("loss", "lejepa_pred", "lejepa_sig", "lejepa_sig_n", "lejepa_pred_r2")
+    assert tr and all(torch.isfinite(torch.tensor([r[k] for k in keys])).all() for r in tr)
