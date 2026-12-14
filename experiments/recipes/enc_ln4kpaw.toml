@@ -1,0 +1,14 @@
+# enc_ln4kpaw: enc_ln4kpa (asinh scaling, SIGReg over the batch) with the prediction error of every window
+# divided by the variance of that window's own targets (--pred-norm window). Nothing else differs.
+# The scaling does two jobs: what the model sees, and how much each star counts in the loss. The standard
+# scaling divides every star by its own scatter, so every star counts the same, but the amplitude is gone.
+# asinh keeps the amplitude, and then large stars lead the loss: a star that varies by 0.02 mag has targets
+# near zero and an error on it costs almost nothing. That is the suspected reason for the lower forecast of
+# enc_ln4ka (tail 0.548 against 0.649 for enc_ln4k). Here the input keeps the amplitude (asinh) and the loss
+# counts every star the same again: its loss is the share of the star's variation that was not predicted.
+# What to watch: the forecast should come back to the level of enc_ln4k / enc_ln4kp. If it does not, the
+# diagnosis is wrong. lejepa_pred_r2_window is 1 - the loss; lejepa_pred_r2 is as in the other recipes.
+extends = "enc_ln4kpa.toml"
+
+[jepa]
+pred_norm = "window"

@@ -201,6 +201,7 @@ class TokenJEPA(nn.Module):
         pred_hidden: bool = False,
         target_alone: bool = False,
         target_stop: bool = False,
+        pred_norm: str = "none",
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -314,6 +315,17 @@ class TokenJEPA(nn.Module):
         self.target_stop = bool(target_stop)
         if self.target_stop and (self.target_tied or not self.no_ema):
             raise ValueError("target_stop needs the no-EMA form with encoder targets (not the tied target)")
+        # pred_norm (tied target): how the prediction error of a window is scaled before the windows are averaged.
+        # "none": as it is (every hidden point counts the same). "window": divided by the variance of the window's
+        # own targets (all its real points), so the loss of a window is the share of that star's variation that was
+        # NOT predicted, and every star counts the same whatever its amplitude. The standard input scaling did this
+        # without saying so (it divides every star by its own scatter); with --norm asinh the amplitude stays in
+        # the input, large stars would lead the loss, and this option gives the even count back.
+        self.pred_norm = str(pred_norm)
+        if self.pred_norm not in ("none", "window"):
+            raise ValueError(f"pred_norm must be 'none' or 'window', got {pred_norm!r}")
+        if self.pred_norm == "window" and not self.target_tied:
+            raise ValueError("pred_norm='window' needs the tied target (target_tied=True)")
         if self.target_norm:
             self.register_buffer("tied_mean", torch.zeros(self.proj_dim))
             self.register_buffer("tied_var", torch.ones(self.proj_dim))
@@ -335,7 +347,8 @@ class TokenJEPA(nn.Module):
                     **({"sig_group": self.sig_group} if self.sig_group != "batch" else {}),
                     **({"pred_hidden": True} if self.pred_hidden else {}),
                     **({"target_alone": True} if self.target_alone else {}),
-                    **({"target_stop": True} if self.target_stop else {}))
+                    **({"target_stop": True} if self.target_stop else {}),
+                    **({"pred_norm": self.pred_norm} if self.pred_norm != "none" else {}))
 
     @property
     def hparams(self) -> dict:
@@ -596,6 +609,21 @@ class TokenJEPA(nn.Module):
         return MAEOutput(loss=loss, pred=pred, target=target, mask=mask, enc_tokens=enc_tokens, enc_positions=v_pos, enc_pad=v_pad)
 
 
+WINDOW_VAR_FLOOR = 1e-2  # in units of the batch variance of the targets (1 with target_norm)
+
+
+def window_variance(T: torch.Tensor, pad: torch.Tensor, floor: float = WINDOW_VAR_FLOOR) -> torch.Tensor:
+    """The variance of each window's own targets ``T [b, n, D]`` over its real points (``pad`` True at padding),
+    averaged over the dimensions: ``[b]``. No gradient: it is a weight of the loss, as the scatter of the standard
+    input scaling was. Never below ``floor``, so a window with almost no variation cannot lead the loss."""
+    with torch.no_grad():
+        real = (~pad).float()[..., None]
+        n = real.sum(1).clamp(min=1)
+        mean = (T * real).sum(1) / n
+        var = (((T - mean[:, None]) ** 2) * real).sum(1) / n
+        return var.mean(-1).clamp(min=floor)
+
+
 def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob=2, n_loc=4, keep=0.15,
                   local_span=(30.0, 80.0), band_drop=0.2, window=250.0, sig_max_n=4096, keep_glob=None, n_thin=0,
                   keep_thin=0.12, predict="all"):
@@ -719,7 +747,11 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         count = ((~qpad)[None] & ~kept).float()  # [n_pred, b, k]
         z_all = T[~pad]
         with torch.autocast(pred.device.type, enabled=False):
-            l_pred = (((pred - Tq[None]) ** 2).mean(-1) * count).sum() / count.sum().clamp(min=1)
+            err = ((pred - Tq[None]) ** 2).mean(-1)  # [n_pred, b, k]
+            mse = (err * count).sum() / count.sum().clamp(min=1)
+            l_pred = mse
+            if model.pred_norm == "window":
+                l_pred = ((err / window_variance(T, pad)[None, :, None]) * count).sum() / count.sum().clamp(min=1)
             if model.sig_group == "window":
                 l_sig, sig_n = sigreg_windows(T, pad, num_slices=model.sig_slices, official=True)
             else:
@@ -760,7 +792,9 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
             t_cnt = Tq[None].expand(n_pred, -1, -1, -1)[count > 0]  # the targets of the counted pairs
             var = float(t_cnt.var(0).mean()) if t_cnt.shape[0] > 1 else 0.0
             stats.update(tied_std=float(z_all.std(0).mean()), hidden_share=float(count.sum() / (w.sum() * n_pred).clamp(min=1)),
-                         pred_r2=1.0 - float(l_pred) / var if var > 0 else 0.0, tied_within=within_share(T, pad))
+                         pred_r2=1.0 - float(mse) / var if var > 0 else 0.0, tied_within=within_share(T, pad))
+            if model.pred_norm == "window":  # 1 - the loss: the mean share of a window's variation that is predicted
+                stats["pred_r2_window"] = 1.0 - float(l_pred)
         stats.update({f"period_{k}_global": v for k, v in hits(f_g).items()})
         stats.update({f"period_{k}_local": v for k, v in hits(f_l).items()})
     star = None
