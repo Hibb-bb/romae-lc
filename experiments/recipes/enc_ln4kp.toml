@@ -1,0 +1,13 @@
+# enc_ln4kp: enc_ln4k with SIGReg over the pooled batch (as in enc_ln2), not inside every window.
+# Nothing else differs from enc_ln4k.
+# Why go back: SIGReg inside a window was added (enc_ln3) against a target that could spread over the batch
+# by telling the stars apart. The target of enc_ln4 is a function of one point's brightness alone, so it
+# cannot carry the star. And SIGReg inside a window asks that the targets of EVERY star have mean 0 and
+# spread 1, which one function of the brightness cannot give. Over the batch it asks for one function that
+# makes the brightness of all stars together bell-shaped: a learned scaling.
+# With enc_ln4k, enc_ln4ka and enc_ln4kpa this gives a 2 x 2 table: SIGReg inside a window or over the
+# batch, standard or asinh scaling.
+extends = "enc_ln4k.toml"
+
+[jepa]
+sig_group = "batch"
