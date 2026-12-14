@@ -350,6 +350,67 @@ the catalogue, 24 double, 19 half, 3 triple, 49 other (`experiments/results/ceph
 5. False alarms: stars without a period and a confidence score.
 6. A model trained on several surveys: waits for the union run of the base recipe (shared with `PLAN.md`).
 
+### Results of 2026-12-13 and 12-14
+
+All on VALIDATION stars, old split, 1 % tolerance, first candidate, exact / with ratios.
+
+**Long windows (c) and synthetic stars (d), each alone and together** (jobs 3777252, 3783792; the same
+points for every run; `sparse_validation_*_enc_ln2_enc_ln2c_enc_ln2d_enc_ln3cd.json`):
+
+| Test | `enc_ln2` | c: `enc_ln2c` | d: `enc_ln2d` | c + d: `enc_ln3cd` |
+|---|---|---|---|---|
+| Synthetic stars, whole light curves | 0.22 / 0.37 | 0.25 / 0.41 | 0.50 / 0.64 | 0.55 / 0.70 |
+| ZTF, 32 points | 0.53 / 0.57 | 0.51 / 0.56 | 0.51 / 0.57 | 0.49 / 0.54 |
+| ZTF, full window | 0.79 / 0.83 | 0.77 / 0.82 | 0.78 / 0.83 | 0.76 / 0.81 |
+| ASAS-SN, 32 points | 0.35 / 0.42 | 0.37 / 0.44 | 0.33 / 0.41 | 0.34 / 0.42 |
+| ASAS-SN, full window | 0.61 / 0.73 | 0.63 / 0.73 | 0.60 / 0.72 | 0.52 / 0.74 |
+| CSS, 32 points | 0.19 / 0.23 | 0.15 / 0.19 | 0.12 / 0.18 | 0.09 / 0.15 |
+| CSS, full window | 0.24 / 0.29 | 0.18 / 0.22 | 0.15 / 0.23 | 0.11 / 0.19 |
+
+- d gives the gain on synthetic stars; c adds a little.
+- On ZTF single windows each costs about 1 point, together 3.
+- ASAS-SN: c helps a little, d costs a little; the drop of the exact score of `enc_ln3cd` (0.52) is not in
+  either alone, and the score with ratios is unchanged: it reports half or double more often.
+- CSS: both cost, d more than c (0.24 -> 0.18 and 0.15), together 0.11. CSS is the survey where the
+  scatter is mostly noise (see the scaling check), so both changes make the model worse on noisy windows.
+
+**Whole light curves by class, with class balance** (`breakdown_validation_ZTF_whole_k.json`): rare three
+pooled (120 stars) `enc_ln3` 0.32, `enc_ln3k` 0.43, `enc_ln3cd` 0.50; eclipsing 0.858 / 0.838 / 0.860;
+all stars 0.833 / 0.826 / 0.841.
+
+**The pipeline** (job 3777305, 5,414 stars, whole light curves, `pipeline_validation_ZTF_whole_enc_ln2_enc_ln3cd.json`).
+"Tight" = Graham's tolerance with dphi = 1/27 against the catalogue period after the same fine search.
+
+| Method | Step | Exact, 1 % | Ratios, 1 % | Exact, tight | Ratios, tight |
+|---|---|---|---|---|---|
+| `enc_ln3cd` | first candidate | 0.841 | 0.887 | 0.165 | 0.177 |
+| `enc_ln3cd` | first + fine search | 0.841 | 0.888 | 0.842 | 0.883 |
+| `enc_ln3cd` | best fit of the top 5 | 0.707 | 0.906 | 0.708 | 0.900 |
+| `enc_ln2` | first + fine search | 0.831 | 0.871 | 0.830 | 0.867 |
+| Lomb-Scargle + doubling | first + fine search | 0.678 | 0.888 | 0.680 | 0.880 |
+| Phase dispersion | best fit of the top 5 | 0.591 | 0.903 | 0.592 | 0.895 |
+| Multi-harmonic AOV | best fit of the top 5 | 0.589 | 0.903 | 0.590 | 0.895 |
+
+The model's grid is too coarse for the tight tolerance; one fine search around its first candidate (about
+9 ms per star) repairs that. Letting the Fourier fit choose among the top 5 costs the model 13 points of
+exact score, because the fit cannot tell a period from its double: the model's own order picks, the fine
+search only sharpens.
+
+**The input scaling, without a model** (`period/scaling_check.py`; `scaling_check_data.json`, all stars;
+`scaling_check_ls800.json`, 800 stars per N):
+
+| Check | Standard | asinh | Error units | Plain magnitudes |
+|---|---|---|---|---|
+| Lomb-Scargle on the scaled values, 16 points (ratios) | 0.22 | 0.32 | 0.32 | 0.32 |
+| the same, 64 points | 0.77 | 0.81 | 0.78 | 0.78 |
+| Same star, ZTF and CSS: folded size within a factor 1.5 | 0.69 | 0.90 | 0.01 | 0.81 |
+| Same star, ZTF and ASAS-SN | 0.61 | 0.84 | 0.18 | 0.80 |
+| Stars with a scaled point beyond 10 (ZTF) | 8.5 % | 0 % | 82 % | |
+
+The scatter the standard scaling divides by, over the typical error: ZTF 6.8, ASAS-SN 3.6, CSS 1.3 (59 %
+of CSS stars below 1.5). Error units are out. asinh does not hurt a plain Fourier sum. The open question
+is the forecast of `enc_ln4ka` (asinh), which is lower than that of `enc_ln4k`; see `PLAN.md`.
+
 ## Open questions and risks
 
 - Window length. The model reads 250-day windows. One TESS sector is a month; PS1 and Gaia have a few

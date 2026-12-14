@@ -428,7 +428,7 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False)
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, pred_norm="none")
 
 
 def test_target_tied_needs_no_ema(capsys):
@@ -1213,3 +1213,64 @@ def test_ln4kpa_trains_with_batch_sigreg_and_the_embed_target(ln4kp_run):
     tr = rows(ln4kp_run, "train")
     keys = ("loss", "lejepa_pred", "lejepa_sig", "lejepa_sig_n", "lejepa_pred_r2")
     assert tr and all(torch.isfinite(torch.tensor([r[k] for k in keys])).all() for r in tr)
+
+
+def test_window_variance_is_per_window_without_padding_and_has_a_floor():
+    torch.manual_seed(0)
+    T = torch.randn(3, 50, 4)
+    T[1] *= 5.0  # a large-amplitude window
+    T[2] *= 1e-4  # a window with almost no variation
+    pad = torch.zeros(3, 50, dtype=torch.bool)
+    pad[0, 30:] = True
+    T[0, 30:] = 100.0  # padding must not count
+    T.requires_grad_(True)
+    v = jepa.window_variance(T, pad)
+    assert not v.requires_grad and v.shape == (3,)
+    assert torch.allclose(v[0], T[0, :30].var(0, unbiased=False).mean(), atol=1e-5)
+    assert torch.allclose(v[1], T[1].var(0, unbiased=False).mean(), atol=1e-4) and v[1] > 15
+    assert v[2] == jepa.WINDOW_VAR_FLOOR
+
+
+def test_ln4kpaw_recipe():
+    from experiments.recipe import read_recipe
+
+    a, b = (read_recipe(f"experiments/recipes/{n}.toml") for n in ("enc_ln4kpaw", "enc_ln4kpa"))
+    assert {k for k in set(a) | set(b) if a.get(k) != b.get(k)} == {"pred_norm"} and a["pred_norm"] == "window"
+
+
+@pytest.fixture(scope="module")
+def ln4kpaw_run(tmp_path_factory):
+    out = tmp_path_factory.mktemp("ln4kpaw") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_ln4kpaw.toml")] + TOY + ["--steps", "4", "--out", str(out)])
+    return out
+
+
+def test_ln4kpaw_trains_and_keeps_the_setting(ln4kpaw_run):
+    enc, _ = load_encoder(str(ln4kpaw_run / "mae.pt"), "cpu")
+    assert enc.model.jepa_hparams["pred_norm"] == "window" and enc.model.pred_norm == "window"
+    tr = rows(ln4kpaw_run, "train")
+    keys = ("loss", "lejepa_pred", "lejepa_sig", "lejepa_pred_r2", "lejepa_pred_r2_window")
+    assert tr and all(torch.isfinite(torch.tensor([r[k] for k in keys])).all() for r in tr)
+    # the loss is 1 - the share predicted, per window
+    assert all(abs(r["lejepa_pred"] - (1.0 - r["lejepa_pred_r2_window"])) < 1e-4 for r in tr)
+
+
+def test_pred_norm_window_makes_every_window_count_the_same(ln4kpaw_run):
+    """Scale the brightness of one window up: with pred_norm='none' its share of the loss grows, with 'window' the
+    loss of each window is its error over its own variance."""
+    enc, _ = load_encoder(str(ln4kpaw_run / "mae.pt"), "cpu")
+    m = enc.model
+    torch.manual_seed(0)
+    T = torch.randn(2, 40, m.proj_dim)
+    T[1] *= 10.0
+    pad = torch.zeros(2, 40, dtype=torch.bool)
+    pred = T + 0.5 * torch.randn_like(T) * T.std(dim=(1, 2), keepdim=True)  # the same relative error in both windows
+    err = ((pred - T) ** 2).mean(-1)
+    plain = err.mean(1)
+    scaled = (err / jepa.window_variance(T, pad)[:, None]).mean(1)
+    assert plain[1] > 50 * plain[0] and 0.5 < float(scaled[1] / scaled[0]) < 2.0
+
+
+def test_pred_norm_needs_the_tied_target():
+    with pytest.raises(SystemExit):
+        train.main(["--recipe", str(RECIPES / "enc_le3.toml"), "--pred-norm", "window"] + TOY + ["--steps", "1", "--out", "/tmp/claude-91745/s/569022479668/scratchpad/never"])
