@@ -274,6 +274,82 @@ with a non-finite loss or gradient is skipped (`train_step`); the cause of those
 It hit every run with the brightness-only target at a fixed step (12,900 to 13,000 with batch 256,
 32,000 to 32,100 with batch 160).
 
+## Where the paper stands (review of 2026-12-13)
+
+All numbers: old split, 1 % tolerance, first candidate, exact / with the integer ratios of
+`period.metrics` allowed (half, double, third, triple, 3/2, 2/3). Files in `period/results/`.
+
+**ZTF, whole light curves** (5,430 test stars, `sparse_test_ZTF_whole_ln2.json`, `..._whole_fpw.json`):
+
+| Method | Exact | With ratios | In the top 5, exact |
+|---|---|---|---|
+| Our model (`enc_ln2`, ZTF only) | 0.82 | 0.86 | 0.93 |
+| Lomb-Scargle + doubling rule | 0.67 | 0.88 | 0.73 |
+| FPW (CPU, 1.25 s per star) | 0.37 | 0.88 | 0.88 |
+| Multi-harmonic AOV | 0.34 | 0.89 | 0.88 |
+| Lomb-Scargle | 0.20 | 0.87 | 0.24 |
+
+The model takes about 18 ms per star end to end; Lomb-Scargle on the GPU about 16 ms.
+
+**Few points, ZTF** (one 250-day window, `sparse_test_ZTF_ln2.json`): `enc_ln2` 0.20 / 0.24 at 16 points,
+0.52 / 0.57 at 32, 0.70 / 0.75 at 64. Best classical tool: 0.09 / 0.37, 0.26 / 0.69, 0.33 / 0.83.
+
+**Other surveys, model trained on ZTF only** (`enc_j1`, `sparse_test_ASASSN.json`, `sparse_test_CSS.json`):
+
+| Survey | Points | Model | Best classical |
+|---|---|---|---|
+| ASAS-SN | 32 | 0.37 / 0.45 | 0.16 / 0.40 |
+| ASAS-SN | all | 0.61 / 0.72 | 0.29 / 0.70 |
+| CSS | 32 | 0.16 / 0.20 | 0.14 / 0.41 |
+| CSS | all | 0.22 / 0.26 | 0.15 / 0.44 |
+
+ATLAS: the classical run failed (job 3708231), so there is no table.
+
+**Synthetic stars with exact periods** (8,500 stars, 17 shapes, whole light curves): classical tools 0.53
+to 0.62 exact. `enc_j1` and `enc_o3_ph` 0.23 (test set). On the validation set: `enc_ln2` 0.22, `enc_ln2c`
+0.25, `enc_ln2d` (a quarter of the draws synthetic) 0.50. Dips at clock times with jitter (GMPDA models,
+1,500 stars): the model 0.02, classical 0.42 to 0.49. So a model trained on catalogue stars learned what
+catalogue stars look like; synthetic training repairs most of it but not all.
+
+**Recipe tests B, C, D** (validation stars, whole light curves, exact; `breakdown_validation_ZTF_whole_recipes.json`):
+
+| Class | Stars | `enc_ln2` | B: period balance | C: long windows | D: synthetic |
+|---|---|---|---|---|---|
+| Eclipsing | 3,990 | 0.857 | 0.863 | 0.863 | 0.857 |
+| RR Lyrae | 1,020 | 0.881 | 0.844 | 0.878 | 0.879 |
+| Rotators | 260 | 0.53 | 0.55 | 0.54 | 0.57 |
+| LPV | 64 | 0.08 | 0.19 | 0.27 | 0.20 |
+| Delta Scuti | 28 | 0.43 | 0.71 | 0.32 | 0.64 |
+| Cepheids | 28 | 0.68 | 0.75 | 0.71 | 0.68 |
+
+B costs RR Lyrae 4 points, so it is out. E = `enc_ln3cd` (C and D on `enc_ln3`): rare classes pooled 0.54
+against 0.46 for `enc_ln2`, the best so far. Class balance (`enc_ln2k`): 0.52, eclipsing binaries -0.02.
+
+**Cepheids**: 1,705 Cepheids with a ZTF light curve, searched again with `period.fine`; 1,610 agree with
+the catalogue, 24 double, 19 half, 3 triple, 49 other (`experiments/results/cepheids/`).
+
+**The tool**: the package `ezperiod` is built (`/projects/bfrf/hibb/ezp`); version 0.0.2 is not uploaded yet.
+
+**The four claims today**
+
+| Claim | Status |
+|---|---|
+| 1. Right peak first | Holds on ZTF and ASAS-SN. |
+| 2. Few observations | Not on ZTF or CSS once ratios are allowed. Holds on ASAS-SN. |
+| 3. Several surveys | ASAS-SN yes, CSS no, with a ZTF-only model. No model trained on several surveys yet. |
+| 4. A tool with a known false-alarm rate | The package exists. No false-alarm rate. |
+
+**Next, in this order**
+
+1. `enc_ln3cd` on every test, on validation stars, next to `enc_ln2` and `enc_ln3`
+   (`experiments/jobs/period_recipe.sh`): synthetic stars, few points on ZTF, ASAS-SN and CSS.
+2. The pipeline numbers (`period/pipeline.py`, `period/jobs/pipeline.sh`): the model's first 5 candidates,
+   then the fine search, against the classical tools treated the same way. With the Graham tolerance.
+3. ATLAS: run the classical side again.
+4. Thinned windows in training (never run).
+5. False alarms: stars without a period and a confidence score.
+6. A model trained on several surveys: waits for the union run of the base recipe (shared with `PLAN.md`).
+
 ## Open questions and risks
 
 - Window length. The model reads 250-day windows. One TESS sector is a month; PS1 and Gaia have a few
