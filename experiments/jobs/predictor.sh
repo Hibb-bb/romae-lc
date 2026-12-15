@@ -1,10 +1,10 @@
 #!/bin/bash
 #SBATCH --job-name=predictor
-#SBATCH --account=bfrf-dtai-gh
-#SBATCH --partition=ghx4
+#SBATCH --account=p32234
+#SBATCH --partition=gengpu
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
-#SBATCH --gpus-per-node=1
+#SBATCH --gres=gpu:h100:1
 #SBATCH --cpus-per-task=16
 #SBATCH --mem=110g
 #SBATCH --time=06:00:00
@@ -13,18 +13,27 @@
 # The predictor alone on a frozen encoder (recipes pred_a1 .. pred_a4), then the forecast cards on VALIDATION
 # stars. Submit from the repo root.
 #   sbatch --job-name=pred_a1 experiments/jobs/predictor.sh pred_a1 [extra flags of experiments.train]
+# The #SBATCH lines above are for Quest (gengpu, --gres). On the GH200 cluster use instead:
+#   --account=bfrf-dtai-gh --partition=ghx4 --gpus-per-node=1   (Quest's submit filter rejects --gpus-per-node)
 # -> experiments/runs/NAME/ and experiments/results/predictor/NAME_{tail10,gap0.3,pgap0.2,g_to_r}.json
 # Settings (environment):
-#   INIT   the frozen run's checkpoint (default /work/hdd/bfrf/hibb/scratch/hf_runs/enc_ln4ka/mae.pt)
-#   DATA   its data (default the new-split ZTFxPC); OUT the run folder; BUDGET seconds of training (default 16000)
+#   INIT   the frozen run's checkpoint (default enc_ln4ka's, under the cluster's own scratch)
+#   DATA   its data (the ZTFxPC that INIT was trained on); OUT the run folder; BUDGET seconds of training (default 16000)
 #   CARDS  1 (default): the cards after the training; 0: training only. BASE=1 also scores INIT itself (once).
 set -uo pipefail
 export HF_DATASETS_DISABLE_PROGRESS_BARS=1 OMP_NUM_THREADS=8 PYTHONUNBUFFERED=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 [ -d .venv ] || VENV=${VENV:-/projects/bfrf/hibb/romae-lc/.venv}
 source "${VENV:-.venv}/bin/activate"
 NAME=${1:?a recipe name: pred_a1 .. pred_a4}; shift
-INIT=${INIT:-/work/hdd/bfrf/hibb/scratch/hf_runs/enc_ln4ka/mae.pt}
-DATA=${DATA:-/projects/bfrf/data/PC_matches_v2/ZTFxPC}
+# A machine without /work/hdd/bfrf (Quest) keeps the frozen run and the data elsewhere; the defaults
+# below are the Delta ones. Set INIT and DATA yourself to override.
+if [ -d /work/hdd/bfrf/hibb ]; then
+    INIT=${INIT:-/work/hdd/bfrf/hibb/scratch/hf_runs/enc_ln4ka/mae.pt}
+    DATA=${DATA:-/projects/bfrf/data/PC_matches_v2/ZTFxPC}
+else
+    INIT=${INIT:-experiments/runs/enc_ln4ka/mae.pt}
+    DATA=${DATA:-/projects/b1094/StarEmbed/data/PC_matches/ZTFxPC}
+fi
 OUT=${OUT:-experiments/runs/$NAME}
 RES=experiments/results/predictor
 mkdir -p $RES
