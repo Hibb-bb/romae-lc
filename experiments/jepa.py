@@ -617,18 +617,13 @@ class TokenJEPA(nn.Module):
         x, v_pos, v_pad = enc.add_cls(x, v_pos, v_pad)
         x = enc.run_transformer(x, v_pos, v_pad, v_values)
         enc_tokens = x
-        x = enc.encoder_to_decoder(x)
-        k = target.shape[1]
-        x = torch.cat([x, enc.mask_token.expand(b, k, -1).to(x.dtype)], dim=1)
-        pos = torch.cat([v_pos, m_pos], dim=2)
-        pad = torch.cat([v_pad, m_pad], dim=1)
-        if self.phase_rope:
-            # as RoMAE's decoder does with phase_rope: the phase in cycles at the context encoder's own frequency
-            f = spectral_frequency(enc.spectral, freq, self.phase_freq)
-            t_days = (pos[:, 0].float() - 1.0) * enc.spectral.time_scale
-            pos = torch.cat([pos, (f[:, None] * t_days)[:, None].to(pos.dtype)], 1)
-        x = enc.decoder(x, enc.decoder_rope.prepare(pos), attention_mask(pad))
-        hid = x[:, -k:]
+        # The predictor, through :meth:`_decode` so that it is the same code training runs
+        # (``forward_views`` -> ``_decode``). It was inlined here and left out ``pred_cond``: a model trained
+        # with ``pred_cond="mean"`` was scored without the conditioning it was trained with, which is what
+        # every card of a ``pred_cond`` run measured before 2026-12-15. With ``pred_cond="none"`` the two
+        # paths are the same computation, so no other run's numbers move.
+        f = spectral_frequency(enc.spectral, freq, self.phase_freq) if self.phase_rope else None
+        hid = self._decode(x, v_pos, v_pad, m_pos, m_pad, f)
         pred = enc.head(hid).float()
         if self.proj is not None:
             pred = self.proj(pred) if self.no_ema else F.layer_norm(self.proj(pred), (self.proj_dim,))

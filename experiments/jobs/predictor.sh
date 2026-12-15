@@ -20,6 +20,8 @@
 #   INIT   the frozen run's checkpoint (default enc_ln4ka's, under the cluster's own scratch)
 #   DATA   its data (the ZTFxPC that INIT was trained on); OUT the run folder; BUDGET seconds of training (default 16000)
 #   CARDS  1 (default): the cards after the training; 0: training only. BASE=1 also scores INIT itself (once).
+#   RES    where the cards go (default experiments/results/predictor). A card that is already there is kept,
+#          so point RES at a fresh folder to score a checkpoint again instead of removing the old cards.
 set -uo pipefail
 export HF_DATASETS_DISABLE_PROGRESS_BARS=1 OMP_NUM_THREADS=8 PYTHONUNBUFFERED=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 [ -d .venv ] || VENV=${VENV:-/projects/bfrf/hibb/romae-lc/.venv}
@@ -35,7 +37,7 @@ else
     DATA=${DATA:-/projects/b1094/StarEmbed/data/PC_matches/ZTFxPC}
 fi
 OUT=${OUT:-experiments/runs/$NAME}
-RES=experiments/results/predictor
+RES=${RES:-experiments/results/predictor}
 mkdir -p $RES
 st=0
 if [ ! -f "$OUT/DONE" ]; then
