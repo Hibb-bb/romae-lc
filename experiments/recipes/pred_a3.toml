@@ -1,0 +1,5 @@
+# pred_a3: pred_a2 with 6 layers, the depth of the encoder. Nothing else differs. Compare with pred_a2.
+extends = "pred_a2.toml"
+
+[model]
+dec_depth = 6

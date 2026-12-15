@@ -23,13 +23,23 @@ shows (collapse, NaN, a shortcut, a clear loss on a headline number beyond seed 
 forecast, about 0.015 on class F1). How the pick is made:
 
 1. SIGReg over the batch, unless `enc_ln4kp` is clearly worse than `enc_ln4k`.
-2. asinh with the loss per window (`enc_ln4kpaw`) if its forecast is within 0.05 of the standard scaling
-   and class F1 and period are not worse. Otherwise the standard scaling.
+2. asinh is the default scaling (decided by the user on 2026-12-14; this replaces "asinh if its forecast is
+   within 0.05 of the standard scaling"). The reason is the design, not a score: the standard scaling divides
+   every star by its own scatter, so it removes the amplitude, and the model gets it back through the error
+   input (Gaia readout of `enc_ln2`, with / without the error input: RR Lyrae amplitude 0.85 / 0.73, mean
+   brightness 0.82 / 0.40). And "what did the other survey measure" only has a physical unit, magnitudes,
+   with asinh; with the standard scaling the target is in units of the other survey's own scatter. The
+   numbers agree: `enc_ln4ka` is ahead of `enc_ln4k` on the period from few points in every cell, most on
+   ASAS-SN and CSS (about +0.06; one seed, preliminary).
+   Only a fatal fault brings the standard scaling back: training fails or collapses; or class F1 drops by
+   more than 0.03 (two times the seed noise); or the period score falls below the standard scaling. A lower
+   forecast score alone does not count: with asinh the model must predict the real amplitude.
+   Still open inside asinh: the loss per window (`enc_ln4kpaw` against `enc_ln4kpa`).
 3. Class balance and long windows: a soft no. Off in the base recipe; simple switches to try again with a
    larger pretraining set.
 4. Synthetic stars: off. They belong to the period paper.
 
-Ideas that wait for later: the CLS bottleneck, group targets, flux input, the turning point of asinh.
+Ideas that wait for later: see the parking list below.
 
 ### Framing
 
@@ -160,6 +170,40 @@ Notes from the reading:
   validation, old split), above our 0.64. To do: score against the number of visible points, and give the
   Fourier fit the same period as the model.
 
+### The evaluation rule: three window lengths (fixed by the user on 2026-12-14)
+
+Every final table is given at three window lengths, in days: **100, 250 and 1,000**. Days and not points,
+because the time span is the physical quantity: it decides which periods can be found and whether a slow
+change is seen. The format is the "lookback length" table of time series papers.
+
+- 100 days: short, like the first season of a new survey. 250 days: the training length, and the link to
+  every earlier number. 1,000 days: slow stars, and enough points for sparse surveys.
+- The state of a star is the mean over its windows of that length, as before.
+- More points in a window than the cap (256): a random subset of 256, as in training. Fewer than the
+  minimum (16): the window is not scored.
+- The column header of every table gives, per survey and length: the median number of points per window,
+  and the share of windows that were scored. A reader sees how sparse each case is.
+- ATLAS covers about 700 days in our data, so its 1,000-day column is the whole light curve (footnote).
+- Only for the runs after the freeze (final recipe, seeds, union models, baselines); not for every run.
+- Outside models keep their own input rule; this rule is for our models.
+- The lengths are fixed here, before the mixed-window runs are read. The 1,000-day column is the test that
+  can show what training on several window lengths gives: a model trained on 250 days alone has never
+  seen such gaps.
+- The 250-day numbers of the old cards stay valid as the middle column.
+- 500 days is an optional fourth column (user, 2026-12-14). No 365-day column: it is close to 500 days
+  with the seasonal gap. In the paper, place the lengths in one sentence: 100 days is about a first season;
+  250 days about one observing season, between the first two Rubin releases (six months and one year);
+  1,000 days about three years of survey. Check the Rubin release spans before printing them.
+- The one mixed-window training run (user, 2026-12-14: one run, keep it if it is better) trains on the same
+  lengths: 100, 250, 500 and 1,000 days. Keep it if the 250-day column on ZTF loses no more than 0.02 and
+  the 1,000-day column gains clearly on a sparse case (ASAS-SN, CSS). Slow stars (period over 100 days) are
+  1.4 % of the training stars (594 of 43,404 in ZTF; 74 in validation), so their score is reported and
+  does not decide.
+
+Code: `encode.py`, `card_forecast.py` and `period_windows.py` take `--window`. Still to do: one job that
+writes the states at the three lengths and runs the class, period, few-label and Gaia readouts on each,
+and the two header numbers.
+
 ### Order of work after the freeze
 
 1. Cross-survey prediction with the models we have (decides the framing).
@@ -168,6 +212,50 @@ Notes from the reading:
 4. The cheap tasks: other band, nearest neighbours, surprise.
 5. The Cepheid check (result 1); then result 3 if time allows.
 6. Baselines from earlier models.
+
+### Parking list (started 2026-12-15)
+
+New ideas go here, not into the work of the week. One fixed slot a week to look at them. An item leaves
+the list only by a decision of the user. Nothing here is promised for the ICML paper.
+
+Changes to the model (outside the freeze):
+- A larger predictor; the mean token as an extra input of the predictor; a mixture of experts with a router
+  on the mean token (a learned template fit). Test first as an add-on on the frozen encoder: same predictor
+  two times larger, then the mean token, then the mixture.
+- One state vector: a second predictor that answers from the pooled state alone (also closes "no single
+  state vector"). The CLS bottleneck is the in-model form.
+- A predictor that gives a range of futures, not one answer (needed for transients and for planning).
+- Flux input (needed for ELAsTiCC pretraining and for transients). The turning point of asinh. Group targets.
+- Class balance and long windows (soft no; simple switches to try again with more pretraining data).
+
+Tests and evaluation, not yet agreed:
+- StarEmbed: the overlap filter (test stars that are in our training set, by position within 2 arcsec; the
+  star list is on Quest or on Hugging Face), and its four readouts (k nearest neighbours and a plain MLP are
+  missing in `few_label`). Parked by the user on 2026-12-15.
+- The row with random weights in the few-label tables.
+- Anomaly detection (user, 2026-12-14: later; the science memo is its place). Layout as StarEmbed: one
+  isolation forest per class on the states, scored on test stars plus the 140 flagged stars (Blazhko RR
+  Lyrae, binaries with a drifting period). A quick check on the mean state of `enc_ln4k` and `enc_ln4ka`
+  gave about random (AUROC 0.41 to 0.60 inside RR Lyrae, 0.67 inside binaries; preliminary). Not tried:
+  the surprise score (the model's own prediction error per window).
+- A fourth survey as an unseen test. Scope set by the user on 2026-12-10: ground surveys only (CSS, LINEAR,
+  PTF, PS1, PGIR); space surveys (TESS, Gaia light curves) are out for now.
+- Larger ASAS-SN and ATLAS sets, like the 780k ZTF catalogue of Chen: the ASAS-SN variable star catalogues
+  (V and g) and ATLAS-VAR DR1, with their own light curves; or forced photometry at the Chen positions.
+- Pretraining our recipe on ELAsTiCC itself, for a fair row against ROMAE and ATAT.
+- The planning task: the model picks its next observation.
+- The target rule on one data set outside astronomy.
+- The leak number of a target (the share of its variance that the measurement setting alone explains).
+- Effective rank of the encoder output (from the SADL paper). Few-pairs linear alignment across surveys
+  (from the Platonic Reasoning paper).
+- Editing the state, with a simulator to say what an edit means.
+
+Science, for later papers:
+- Metal content of RR Lyrae stars from few points; a map of the halo.
+- Eclipsing binary parameters with a simulator and the frozen state.
+- Cepheids and the shape of the disc.
+- Giant planets around faint red dwarfs in ZTF: a box search to detect, the model to clean and to rank.
+- Similarity search on what the model fails to predict (for rare narrow events).
 
 ## ICML plan (agreed 2026-11-03)
 

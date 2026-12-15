@@ -202,6 +202,7 @@ class TokenJEPA(nn.Module):
         target_alone: bool = False,
         target_stop: bool = False,
         pred_norm: str = "none",
+        pred_cond: str = "none",
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -329,6 +330,18 @@ class TokenJEPA(nn.Module):
         if self.target_norm:
             self.register_buffer("tied_mean", torch.zeros(self.proj_dim))
             self.register_buffer("tied_var", torch.ones(self.proj_dim))
+        # pred_cond: what the predictor's query tokens are told besides their position. "none": nothing (every
+        # query starts as the same mask token). "mean": the mean of the view's encoder outputs, through one linear
+        # layer, is added to every query token, so the predictor is told what kind of star it answers for.
+        # The layer starts at zero (the model starts as without it) and is built last (the weights above start
+        # the same). Off: no module, no state-dict name.
+        self.pred_cond = str(pred_cond)
+        if self.pred_cond not in ("none", "mean"):
+            raise ValueError(f"pred_cond must be 'none' or 'mean', got {pred_cond!r}")
+        if self.pred_cond == "mean":
+            self.pred_cond_layer = nn.Linear(d, self.context.dec_cfg.d_model)
+            nn.init.zeros_(self.pred_cond_layer.weight)
+            nn.init.zeros_(self.pred_cond_layer.bias)
 
     # ---- what the loaders, probes and the pretraining script read
     @property
@@ -348,7 +361,8 @@ class TokenJEPA(nn.Module):
                     **({"pred_hidden": True} if self.pred_hidden else {}),
                     **({"target_alone": True} if self.target_alone else {}),
                     **({"target_stop": True} if self.target_stop else {}),
-                    **({"pred_norm": self.pred_norm} if self.pred_norm != "none" else {}))
+                    **({"pred_norm": self.pred_norm} if self.pred_norm != "none" else {}),
+                    **({"pred_cond": self.pred_cond} if self.pred_cond != "none" else {}))
 
     @property
     def hparams(self) -> dict:
@@ -415,8 +429,27 @@ class TokenJEPA(nn.Module):
         model.load_state_dict(ckpt["state_dict"])
         return model
 
+    #: the predictor: everything between the encoder's outputs and the predicted latent (the projection after
+    #: it is shared with the targets, so it belongs to the encoder side)
+    PREDICTOR_PREFIXES = ("context.encoder_to_decoder.", "context.mask_token", "context.decoder.", "context.decoder_rope.", "context.head.", "pred_cond_layer.")
+
+    def is_predictor(self, name: str) -> bool:
+        return name.startswith(self.PREDICTOR_PREFIXES)
+
+    def freeze_encoder(self) -> int:
+        """Only the predictor trains from here on (:attr:`PREDICTOR_PREFIXES`); the encoder, the projection and
+        so the targets are fixed. Returns the number of weights that still train."""
+        n = 0
+        for name, p_ in self.named_parameters():
+            p_.requires_grad_(self.is_predictor(name))
+            n += p_.numel() if p_.requires_grad else 0
+        if n == 0:
+            raise ValueError("freeze_encoder: no predictor weight found")
+        self.encoder_frozen = True  # the running statistics of the targets (target_norm) stop moving too
+        return n
+
     # ---- training
-    def init_from_mae(self, ckpt: dict) -> None:
+    def init_from_mae(self, ckpt: dict, fresh_predictor: bool = False) -> None:
         """Warm start: the context encoder's backbone (projection, transformer,
         spectral layer, CLS, absolute-time features) and the predictor's
         decoder from a masked-autoencoder checkpoint of the same shape; the
@@ -428,9 +461,11 @@ class TokenJEPA(nn.Module):
             # reconstruction head; a resized predictor starts fresh. (Before 11-06 this path copied nothing: the keys
             # carry a "context." prefix, so J3, J3b, J4 and the Phase 1 runs all trained from random weights.)
             own = self.state_dict()
-            picked = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape}
+            picked = {k: v for k, v in sd.items() if k in own and own[k].shape == v.shape and not (fresh_predictor and self.is_predictor(k))}
             missing = [k for k in own if k not in picked]
             self.load_state_dict(picked, strict=False)
+            if fresh_predictor:
+                print(f"the predictor starts fresh: {sum(self.is_predictor(k) for k in own)} tensors not copied", flush=True)
             print(f"warm start from the JEPA: {len(picked)} tensors copied, {len(missing)} left as initialised "
                   f"({', '.join(missing[:6])}{'...' if len(missing) > 6 else ''})", flush=True)
             if len(picked) == 0:
@@ -495,9 +530,10 @@ class TokenJEPA(nn.Module):
             if self.training and pad is not None and int((~pad).sum()) > 1:
                 real = t[~pad]
                 mean, var = real.mean(0), real.var(0)
-                with torch.no_grad():
-                    self.tied_mean.lerp_(mean.detach(), 0.01)
-                    self.tied_var.lerp_(var.detach(), 0.01)
+                if not getattr(self, "encoder_frozen", False):  # frozen: the stored statistics stay as loaded
+                    with torch.no_grad():
+                        self.tied_mean.lerp_(mean.detach(), 0.01)
+                        self.tied_var.lerp_(var.detach(), 0.01)
             else:
                 mean, var = self.tied_mean, self.tied_var
             return (t - mean) / (var + 1e-8).sqrt()
@@ -508,7 +544,11 @@ class TokenJEPA(nn.Module):
         enc = self.context
         b, k = x_enc.shape[0], q_pos.shape[2]
         x = enc.encoder_to_decoder(x_enc)
-        x = torch.cat([x, enc.mask_token.expand(b, k, -1).to(x.dtype)], dim=1)
+        q = enc.mask_token.expand(b, k, -1).to(x.dtype)
+        if self.pred_cond == "mean":
+            real = (~v_pad).to(x_enc.dtype)[..., None]
+            q = q + self.pred_cond_layer((x_enc * real).sum(1) / real.sum(1).clamp_min(1.0))[:, None].to(x.dtype)
+        x = torch.cat([x, q], dim=1)
         pos = torch.cat([v_pos, q_pos], dim=2)
         pad = torch.cat([v_pad, q_pad], dim=1)
         if self.phase_rope:

@@ -70,3 +70,83 @@ def test_summary_table(tmp_path):
     assert "| enc_a | 20 | 0.600 ± 0.010 | 0.580 ± 0.020 | 0.900 | 0.700 | 0.500 / 0.800 | 0.400 / 0.700 | 0.400 | 0.700 |" in text
     assert "gap0.3" not in text and "RF F1" not in text  # empty columns are left out
     assert summary.rows(tmp_path, ["enc_b", "missing"])[0]["run"] == "enc_b"
+
+
+def test_band_mode_hides_one_band_and_scores_only_it():
+    import torch
+
+    from experiments.eval.card_forecast import band_coordinates, band_ids, band_mask
+    from experiments.windows import TokenSpec
+    from src.data import PC_BANDS
+    from src.tokenize import wavelengths_for
+
+    m = Mode(hide_bands=("g_ASASSN",), see_bands=("g_ZTF", "r_ZTF"))
+    assert m.bands and m.gap and not m.pgap and m.suffix == "_hide-g_ASASSN_see-g_ZTF+r_ZTF"
+    assert Mode(hide_bands=("o_ATLAS",)).suffix == "_hide-o_ATLAS" and not Mode().bands
+    assert band_ids(["g_ZTF", "g_ASASSN"]) == [0, 5]
+    spec = TokenSpec(dict(band_wavelengths=wavelengths_for(PC_BANDS), time_scale=1.0), (0.0, 1.0))
+    g, r, a = band_ids(["g_ZTF", "r_ZTF", "g_ASASSN"])
+    coords = band_coordinates(spec, [g, r, a])
+    assert len(set(coords.tolist())) == 3  # ZTF g and ASAS-SN g are close in wavelength but not the same
+    # two windows: the first has 3 ASAS-SN points among 7, the second has none among 4 (3 pads)
+    frames = [(np.arange(7, dtype=np.float32), np.zeros(7, np.float32), np.array([g, a, r, a, g, a, r]), np.ones(7, np.float32)),
+              (np.arange(4, dtype=np.float32), np.zeros(4, np.float32), np.array([g, r, g, r]), np.ones(4, np.float32))]  # fmt: skip
+    tok = spec.tokens(frames)
+    torch.manual_seed(0)
+    mask, scored = band_mask(tok.positions[:, 1].float(), tok.pad_mask, coords[2:])
+    assert scored[0].tolist() == [False, True, False, True, False, True, False] and not scored[1].any()
+    assert mask.sum(1).tolist() == [3, 3]  # the same hidden count in every row
+    assert (mask[0] == scored[0]).all() and mask[1, 4:].all()  # the row without the band is topped up with its pads
+    # a row that holds only the hidden band keeps one visible token
+    only = spec.tokens([(np.arange(3, dtype=np.float32), np.zeros(3, np.float32), np.array([a, a, a]), np.ones(3, np.float32))])
+    _, s2 = band_mask(only.positions[:, 1].float(), only.pad_mask, coords[2:])
+    assert not s2.any()
+
+
+def test_band_records_keeps_stars_with_both_surveys():
+    from experiments.eval.card_forecast import band_ids, band_records
+    from experiments.windows import TokenSpec
+    from src import Record
+    from src.data import PC_BANDS
+    from src.tokenize import wavelengths_for
+    import pytest
+
+    g, r, a, o = band_ids(["g_ZTF", "r_ZTF", "g_ASASSN", "o_ATLAS"])
+    spec = TokenSpec(dict(band_wavelengths=wavelengths_for(PC_BANDS), time_scale=1.0), (0.0, 1.0))
+
+    def rec(bands):
+        n = len(bands)
+        return Record(t=np.arange(n, dtype=np.float32), y=np.zeros(n, np.float32), err=np.ones(n, np.float32), band=np.array(bands), label=0, period=1.0)
+
+    data = {"validation": [rec([g] * 5 + [r] * 5 + [a] * 4 + [o] * 6), rec([g] * 10), rec([g] * 2 + [a] * 9)]}
+    out = band_records(data, ("validation",), Mode(hide_bands=("g_ASASSN",), see_bands=("g_ZTF", "r_ZTF")), spec, 8)
+    assert len(out["validation"]) == 1  # the second star has no hidden point, the third too few visible ones
+    assert sorted(set(out["validation"][0].band.tolist())) == [g, r, a] and out["validation"][0].n == 14
+    every = band_records(data, ("validation",), Mode(hide_bands=("g_ASASSN",)), spec, 8)
+    assert every["validation"][0].n == 20  # without --see-bands every other band stays visible
+    with pytest.raises(SystemExit, match="both hidden and visible"):
+        band_records(data, ("validation",), Mode(hide_bands=("g_ZTF",), see_bands=("g_ZTF",)), spec, 8)
+
+
+def test_band_mode_hide_share_is_the_same_band_reference():
+    import torch
+
+    from experiments.eval.card_forecast import band_coordinates, band_ids, band_mask, band_records
+    from experiments.windows import TokenSpec
+    from src import Record
+    from src.data import PC_BANDS
+    from src.tokenize import wavelengths_for
+
+    m = Mode(hide_bands=("g_ZTF",), see_bands=("g_ZTF",), hide_share=0.5)
+    assert m.bands and m.suffix == "_hide-g_ZTF_see-g_ZTF_share0.5"
+    spec = TokenSpec(dict(band_wavelengths=wavelengths_for(PC_BANDS), time_scale=1.0), (0.0, 1.0))
+    (g,) = band_ids(["g_ZTF"])
+    frames = [(np.arange(n, dtype=np.float32), np.zeros(n, np.float32), np.full(n, g), np.ones(n, np.float32)) for n in (10, 6)]
+    tok = spec.tokens(frames)
+    torch.manual_seed(0)
+    mask, scored = band_mask(tok.positions[:, 1].float(), tok.pad_mask, band_coordinates(spec, [g]), share=0.5)
+    assert scored.sum(1).tolist() == [5, 3] and not (scored & tok.pad_mask).any()
+    assert mask.sum(1).tolist() == [5, 5] and (mask[0] == scored[0]).all()  # the short row is topped up with pads
+    rec = lambda n: Record(t=np.arange(n, dtype=np.float32), y=np.zeros(n, np.float32), err=np.ones(n, np.float32), band=np.full(n, g), label=0, period=1.0)
+    out = band_records({"validation": [rec(40), rec(20), rec(1)]}, ("validation",), m, spec, 16)
+    assert [r.n for r in out["validation"]] == [40]  # 20 points leave 10 visible, fewer than 16

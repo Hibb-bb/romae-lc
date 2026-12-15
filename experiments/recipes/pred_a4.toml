@@ -1,0 +1,8 @@
+# pred_a4: pred_a1 (today's size) with the mean of the view's encoder outputs added to every query token
+# (--pred-cond mean): the predictor is told what kind of star it answers for. It adds one linear layer.
+# The cheap form of the mixture-of-experts idea: if this helps, a router on the same input is the next step;
+# if not, a mixture is unlikely to help. Compare with pred_a1.
+extends = "pred_a1.toml"
+
+[jepa]
+pred_cond = "mean"

@@ -1,0 +1,13 @@
+# enc_ln4pa: enc_ln4kpa without class balance. The base of the final recipe by the freeze rules of
+# docs/PLAN.md (2026-12-14): the target of enc_ln4, SIGReg over the batch (rule 1), asinh scaling (rule 2),
+# no class balance (rule 3). Every star is drawn once per epoch; no label and no catalogue period chooses
+# the draws. This combination has not been trained before: enc_ln4kp, enc_ln4kpa and enc_ln4kpaw all have
+# class balance on.
+# If rule 1 falls (enc_ln4kp clearly worse than enc_ln4k), set sig_group back to "window" here.
+# If the loss per window goes in (enc_ln4kpaw against enc_ln4kpa), add pred_norm = "window" here.
+# Three-survey run: the same recipe with the union data and its step count on the command line, as for
+# enc_ln4k_union (--data .../ZTF-ATLAS-ASASSN-union --steps 76000 --out experiments/runs/enc_ln4pa_union).
+extends = "enc_ln4kpa.toml"
+
+[train]
+class_balance = 0.0

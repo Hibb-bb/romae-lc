@@ -1,0 +1,8 @@
+# pred_a2: pred_a1 with a larger predictor: the width of the encoder (384, 6 heads) and 4 layers
+# (today: width 192, 3 heads, 2 layers). Nothing else differs. Compare with pred_a1.
+extends = "pred_a1.toml"
+
+[model]
+dec_width = 384
+dec_depth = 4
+dec_heads = 6

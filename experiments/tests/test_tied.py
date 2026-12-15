@@ -428,7 +428,8 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, pred_norm="none")
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, pred_norm="none",
+                                                 pred_cond="none", freeze_encoder=False, pred_fresh=False)
 
 
 def test_target_tied_needs_no_ema(capsys):
@@ -1274,3 +1275,70 @@ def test_pred_norm_window_makes_every_window_count_the_same(ln4kpaw_run):
 def test_pred_norm_needs_the_tied_target():
     with pytest.raises(SystemExit):
         train.main(["--recipe", str(RECIPES / "enc_le3.toml"), "--pred-norm", "window"] + TOY + ["--steps", "1", "--out", "/tmp/claude-91745/s/569022479668/scratchpad/never"])
+
+
+# ---- the predictor alone on a frozen encoder (recipes pred_a1 .. pred_a4)
+
+
+@pytest.fixture(scope="module")
+def frozen_base(tmp_path_factory):
+    out = tmp_path_factory.mktemp("pred_base") / "run"
+    train.main(["--recipe", str(RECIPES / "enc_ln4ka.toml")] + TOY + ["--steps", "3", "--out", str(out)])
+    return out
+
+
+def _state(run):
+    return torch.load(run / "mae.pt", map_location="cpu", weights_only=False)["state_dict"]
+
+
+@pytest.mark.parametrize("name", ["pred_a1", "pred_a2", "pred_a4"])
+def test_predictor_recipes_train_only_the_predictor(frozen_base, tmp_path, name):
+    out = tmp_path / name
+    # the toy flags set a small predictor; pred_a2 gets another size, so its predictor cannot be copied
+    size = ["--dec-width", "64", "--dec-depth", "2", "--dec-heads", "2"] if name == "pred_a2" else []
+    train.main(["--recipe", str(RECIPES / f"{name}.toml")] + TOY + size + ["--steps", "3", "--out", str(out), "--jepa-init", str(frozen_base / "mae.pt")])
+    enc, _ = load_encoder(str(out / "mae.pt"), "cpu")
+    m = enc.model
+    base, new = _state(frozen_base), _state(out)
+    pred = [k for k in new if m.is_predictor(k)]
+    # "target." is the copy for the EMA form; the no-EMA form never reads it, and its predictor part follows the size
+    rest = [k for k in new if not m.is_predictor(k) and not m.is_predictor(k.replace("target.", "context.", 1))]
+    assert pred and rest and all(k in base and torch.equal(base[k], new[k]) for k in rest)  # the encoder side is as loaded
+    moved = [k for k in pred if k not in base or base[k].shape != new[k].shape or not torch.equal(base[k], new[k])]
+    assert len(moved) > len(pred) // 2  # the predictor started fresh and trained
+    assert all(torch.isfinite(torch.tensor(r["loss"])) for r in rows(out, "train"))
+    if name == "pred_a2":
+        from experiments.recipe import read_recipe
+
+        r = read_recipe(RECIPES / "pred_a2.toml")
+        assert (r["dec_width"], r["dec_depth"], r["dec_heads"]) == (384, 4, 6) and read_recipe(RECIPES / "pred_a3.toml")["dec_depth"] == 6
+        assert m.dec_cfg.d_model == 64 and m.dec_cfg.depth == 2
+    if name == "pred_a4":
+        assert m.jepa_hparams["pred_cond"] == "mean" and float(new["pred_cond_layer.weight"].abs().sum()) > 0
+    else:
+        assert "pred_cond" not in m.jepa_hparams and "pred_cond_layer.weight" not in new
+
+
+def test_predictor_options_need_a_warm_start():
+    for flag in ("--freeze-encoder", "--pred-fresh"):
+        with pytest.raises(SystemExit):
+            train.main(["--recipe", str(RECIPES / "enc_ln4ka.toml"), flag] + TOY + ["--steps", "1", "--out", "/tmp/claude-91745/s/569022479668/scratchpad/never2"])
+
+
+def test_pred_cond_starts_as_the_plain_predictor(frozen_base):
+    """The extra layer starts at zero, so a model with pred_cond='mean' and the same weights predicts the same."""
+    enc, _ = load_encoder(str(frozen_base / "mae.pt"), "cpu")
+    plain = enc.model
+    cond = jepa.TokenJEPA(**plain.hparams, decoder=plain.dec_cfg, mask_ratio=plain.mask_ratio, **dict(plain.jepa_hparams, pred_cond="mean"))
+    cond.load_state_dict(plain.state_dict(), strict=False)
+    torch.manual_seed(0)
+    x = torch.randn(2, 9, plain.proj[0].in_features)  # encoder outputs: the encoder width
+    pos = torch.rand(2, 2, 9)
+    pad = torch.zeros(2, 9, dtype=torch.bool)
+    qpos = torch.rand(2, 2, 4)
+    qpad = torch.zeros(2, 4, dtype=torch.bool)
+    f = torch.full((2,), 0.5) if plain.phase_rope else None
+    plain.eval(), cond.eval()
+    with torch.no_grad():
+        a, b = plain._decode(x, pos, pad, qpos, qpad, f), cond._decode(x, pos, pad, qpos, qpad, f)
+    assert torch.allclose(a, b, atol=1e-6)

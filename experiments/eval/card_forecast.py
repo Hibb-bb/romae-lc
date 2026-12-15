@@ -16,6 +16,12 @@ only) falls in a band W cycles wide at a random place in the cycle, the same ban
 window. No same-phase point is left to copy: the predictor must know the shape of the curve. Scored as
 gap mode; stars without a catalogue period are skipped.
 
+Band mode (``--hide-bands NAMES``): hide every real token of these bands (for example ``g_ASASSN``) and show
+the rest, or only ``--see-bands`` (for example the three ZTF bands). With bands of two surveys this is the
+cross-survey prediction: see one survey, predict what the other one measured, at its own times. Scored as gap
+mode. Every band is centred (and scaled) by itself, so what is predicted is the change of the hidden band, not
+its offset from the visible one. Use a data set that holds both surveys (``--data .../ZTF-ATLAS-ASASSN-min2``).
+
 Rows:
   recon head                 the predictor's own magnitude output (trained with --jepa-recon-weight)
   predicted latent [mlp]     an MLP decoder of the predicted latent (the projection), fitted on the TARGET
@@ -53,7 +59,9 @@ from experiments.checkpoint import load_encoder
 from experiments.data import data_args_from, load_data
 from experiments.eval.common_eval import ZTFXPC, eval_device, fourier_forecast, run_name, spectral_layers, window_dataset, window_loader, write_json, zstats
 from experiments.windows import sigma_of
+from experiments.eval.encode import subset_points
 from experiments.masks import forecast_tail_mask
+from src.data import PC_BANDS
 from src.model import spectral_frequency
 
 #: The protocol of the test card (the old test_forecast.sh).
@@ -72,6 +80,14 @@ class Mode:
     phase_gap: float | None = None  # phase-gap mode: width of the hidden band, cycles
     min_context: int = 16  # windows with fewer visible tokens are not scored
     harmonics: int = 4  # of the Fourier baselines
+    hide_bands: tuple | None = None  # band mode: names of the bands whose tokens are hidden and scored
+    see_bands: tuple | None = None  # band mode: names of the visible bands (None: every other band)
+    hide_share: float | None = None  # band mode: hide only this share of the points of the hidden bands (at random);
+    # the rest of those bands stays visible. With the same band hidden and visible this is the same-band reference.
+
+    @property
+    def bands(self) -> bool:
+        return bool(self.hide_bands)
 
     @property
     def pgap(self) -> bool:
@@ -79,7 +95,7 @@ class Mode:
 
     @property
     def gap(self) -> bool:
-        return self.gap_share is not None or self.pgap
+        return self.gap_share is not None or self.pgap or self.bands
 
     @property
     def dt_bins(self) -> list:
@@ -93,6 +109,9 @@ class Mode:
 
     @property
     def suffix(self) -> str:
+        if self.bands:
+            return ("_hide-" + "+".join(self.hide_bands) + ("_see-" + "+".join(self.see_bands) if self.see_bands else "")
+                    + (f"_share{self.hide_share:g}" if self.hide_share else ""))
         return f"_pgap{self.phase_gap:g}" if self.pgap else f"_gap{self.gap_share:g}" if self.gap else ""
 
 
@@ -124,6 +143,39 @@ def phase_gap_mask(t_days, pad, period, width):
     return torch.zeros_like(pad).scatter_(1, score.topk(k, dim=1).indices, True), band
 
 
+def band_ids(names) -> list:
+    """Band names (``src.data.PC_BANDS``) -> band ids."""
+    bad = sorted(set(names) - set(PC_BANDS))
+    if bad:
+        raise SystemExit(f"unknown bands {bad}; known: {', '.join(PC_BANDS)}")
+    return [PC_BANDS.index(b) for b in names]
+
+
+def band_coordinates(spec, ids) -> torch.Tensor:
+    """The band coordinate (``positions[:, 1]``) that the tokenizer gives to each band id: a token's band is
+    read back from it. Two bands with the same wavelength share a coordinate and cannot be told apart."""
+    z = np.zeros(1, np.float32)
+    return torch.stack([spec.tokens([(z, z, np.array([i], np.int64), np.ones(1, np.float32))]).positions[0, 1, 0] for i in ids])
+
+
+def band_mask(coord, pad, hide, tol=1e-4, share=None):
+    """Hide the real tokens whose band coordinate is one of ``hide`` (with ``share``: a random share of them,
+    at least one in a row that has any). Rows are topped up to the same hidden
+    count with pads, then random real tokens that are NOT scored (the scored set is returned separately).
+    A row keeps at least one visible token."""
+    real = ~pad
+    band = real & ((coord[..., None] - hide.to(coord)[None, None]).abs() < tol).any(-1)
+    if share is not None:
+        r = torch.rand(pad.shape, device=pad.device)
+        n_hide = (band.sum(1).float() * share).round().clamp(min=1)
+        rank = torch.where(band, r, torch.full_like(r, 2.0)).argsort(1).argsort(1)
+        band = band & (rank < n_hide[:, None])
+    band &= (real.sum(1) - band.sum(1) >= 1)[:, None]
+    k = max(min(int(band.sum(1).max()), pad.shape[1] - 1), 1)
+    score = torch.rand(pad.shape, device=pad.device) + 1.0 * pad.float() + 4.0 * band.float()
+    return torch.zeros_like(pad).scatter_(1, score.topk(k, dim=1).indices, True), band
+
+
 @torch.no_grad()
 def collect(model, ds, spec, window, recs, mode, dev):
     """Per hidden scored token: star, window, t (days in window), dt, m, sigma, recon, predicted and target latent;
@@ -135,12 +187,15 @@ def collect(model, ds, spec, window, recs, mode, dev):
     H = dict(star=[], win=[], t=[], dt=[], m=[], sig=[], recon=[], pred=[], target=[], nctx=[], n30=[])
     W = dict(t=[], m=[], sig=[], f=[], star=[])
     n_win = 0
+    hide = band_coordinates(spec, band_ids(mode.hide_bands)).to(dev) if mode.bands else None
     for b in loader:
         tok = b["tokens"]
         values, positions, pad = tok.values.to(dev), tok.positions.to(dev), tok.pad_mask.to(dev)
         sig_all = sigma_of(tok, spec).to(dev)  # the true error, also when the model gets none
         t_days = (positions[:, 0].float() - 1.0) * ts
-        if mode.pgap:
+        if mode.bands:
+            mask, tail = band_mask(positions[:, 1].float(), pad, hide, share=mode.hide_share)  # only the hidden bands are scored
+        elif mode.pgap:
             per = torch.tensor([float(recs[int(o)].period or float("nan")) for o in b["obj"]], device=dev)
             mask, tail = phase_gap_mask(t_days, pad, per, mode.phase_gap)  # only the band is scored
         elif mode.gap:
@@ -149,6 +204,13 @@ def collect(model, ds, spec, window, recs, mode, dev):
         else:
             mask, _ = forecast_tail_mask(torch.zeros_like(pad), t_days, pad, window, (mode.tail, mode.tail), 1.0)
             tail = (~pad) & (t_days > window - mode.tail)
+        if mode.bands:  # only windows that hold enough visible points and a hidden point go through the model
+            rows = (((~mask) & (~pad)).sum(1) >= mode.min_context) & tail.any(1)
+            if not bool(rows.any()):
+                continue
+            values, positions, pad, sig_all, t_days = values[rows], positions[rows], pad[rows], sig_all[rows], t_days[rows]
+            b = dict(b, obj=b["obj"][rows.cpu()])
+            mask, tail = band_mask(positions[:, 1].float(), pad, hide, share=mode.hide_share)  # again: the hidden count must be the same in every row
         if int(mask.sum()) == 0:
             continue
         for m_ in spec_layers:
@@ -262,6 +324,35 @@ def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None):
     return out
 
 
+def band_records(data, splits, mode, spec, min_points):
+    """Band mode: every record cut to the visible and the hidden bands (the scaling is not done again). A star
+    is kept when it has at least ``min_points`` visible points and one hidden point. Returns ``{split: records}``."""
+    hide = band_ids(mode.hide_bands)
+    see = band_ids(mode.see_bands) if mode.see_bands else None
+    share = mode.hide_share
+    if see is not None and set(see) & set(hide) and share is None:
+        raise SystemExit("a band cannot be both hidden and visible (unless --hide-share hides only a part of it)")
+    out = {}
+    for s in splits:
+        kept = []
+        for r in data[s]:
+            ids = sorted(set(hide) | (set(see) if see is not None else set(int(b) for b in r.bands)))
+            cut = subset_points(r, ids)
+            n_hide = int(np.isin(cut.band, hide).sum())
+            if share is not None:  # only a share of the band is hidden; two points at least, one to hide and one to see
+                n_hide = int(round(n_hide * share)) if n_hide >= 2 else 0
+            if n_hide >= 1 and cut.n - n_hide >= min_points:
+                kept.append(cut)
+        shown = sorted({int(b) for r in kept[:500] for b in r.bands} - set(hide))
+        coords = band_coordinates(spec, hide + shown)
+        if share is None and len(shown) and (coords[: len(hide), None] - coords[None, len(hide):]).abs().min() < 1e-4:
+            raise SystemExit("a hidden band has the same wavelength as a visible band: the two cannot be told apart")
+        print(f"{s}: {len(kept)} of {len(data[s])} stars have at least {min_points} visible points and a hidden point "
+              f"(hidden {list(mode.hide_bands)}, visible {[PC_BANDS[i] for i in shown]})", flush=True)
+        out[s] = kept
+    return out
+
+
 def pick_stars(data, split, fit_split, n_stars, n_fit, rng):
     """The stars of one run, in a seeded random order: only stars with at least 64 points.
 
@@ -297,7 +388,10 @@ def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000,
     dargs = data_args_from(meta.args)
     dargs.data = data
     splits = (split,) if fit_split is None else tuple(dict.fromkeys((split, fit_split)))
-    recs, star_train = pick_stars(load_data(dargs, splits=splits), split, fit_split, n_stars, n_fit, rng)
+    loaded = load_data(dargs, splits=splits)
+    if mode.bands:
+        loaded = band_records(loaded, splits, mode, spec, cfg.min_tokens)
+    recs, star_train = pick_stars(loaded, split, fit_split, n_stars, n_fit, rng)
     print(f"{split}: {int((~star_train).sum())} stars scored; decoder on {int(star_train.sum())} stars of {fit_split or split}", flush=True)
     ds = window_dataset(split, recs, cfg, stride)
     t0 = time.time()
@@ -324,12 +418,17 @@ def main(argv=None):
     ap.add_argument("--harmonics", type=int, default=4)
     ap.add_argument("--gap-share", type=float, default=None, help="gap mode: hide this share of real tokens at random")
     ap.add_argument("--phase-gap", type=float, default=None, help="phase-gap mode: hide a band this many cycles wide (catalogue period)")
+    ap.add_argument("--hide-bands", nargs="+", default=None, help="band mode: hide and score every token of these bands (e.g. g_ASASSN)")
+    ap.add_argument("--see-bands", nargs="+", default=None, help="band mode: the visible bands (default: every other band of the data)")
+    ap.add_argument("--hide-share", type=float, default=None, help="band mode: hide only this share of the points of --hide-bands; "
+                    "the rest of them stays visible (same band hidden and visible: the same-band reference)")
     ap.add_argument("--window", type=float, nargs="+", default=[0.0], help="window lengths in days, one result each (0 = the checkpoint's)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--out", default=None)
     ap.add_argument("--save-npz", default=None)
     a = ap.parse_args(argv)
-    mode = Mode(a.tail, tuple(a.dt), a.gap_share, a.phase_gap, a.min_context, a.harmonics)
+    mode = Mode(a.tail, tuple(a.dt), a.gap_share, a.phase_gap, a.min_context, a.harmonics,
+                tuple(a.hide_bands) if a.hide_bands else None, tuple(a.see_bands) if a.see_bands else None, a.hide_share)
     results = {}
     for ck in a.ckpts:
         for w in a.window:

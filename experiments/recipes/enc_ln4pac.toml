@@ -1,0 +1,33 @@
+# enc_ln4pac: enc_ln4pa with training windows of several lengths, and twice the steps. The one mixed-window
+# run (user, 2026-12-14: one run, keep it if it is better; no class or period balance).
+# Why: a model that works at one window length only can be attacked, and time scales matter in this field.
+# A slow star does not fit in 250 days; a sparse survey has few points in a short window; a new survey's
+# first season is short. And a long window holds surveys a short one cannot: ATLAS (to mid 2017) and ZTF
+# (from March 2018) never share a 250-day window, but they share a 1,000-day one, so the union model can
+# train on the two together and "see ZTF, predict ATLAS" can be asked.
+# What differs from enc_ln4pa, all three because of the window lengths:
+# - windows = [100, 250, 500, 1000]: every training window takes one of these lengths at random, among those
+#   the star's time span can host, still with at most 256 points. The length does not depend on the class or
+#   the period (it must not: the model could read the class from the length). The same lengths as the
+#   evaluation rule (100, 250, 1,000 and 500 as an option).
+# - lam_max = 2000: the time encoding's longest wavelength is twice the longest window (the rule of every
+#   run; 500 days for the 250-day window).
+# - spectral_rel = 0.00025 (0.0005 before): the period layer's frequency grid is twice as fine. The width of
+#   a peak in relative frequency is P / T. With T = 250 days and the old step, a peak is wider than a step
+#   for P > 0.125 d. With T = 1,000 days that needs P > 0.5 d, so the peaks of most stars (RR Lyrae 0.5 d,
+#   contact binaries 0.3 d) would fall between two grid points. Half the step brings the limit to 0.25 d.
+#   enc_ln2c did not do this (0.0005 with windows to 2,000 days). It costs time in that layer: see the
+#   60-step check before the long run.
+# - steps: twice those of the base (more to learn): 107,200 here; for the union data pass --steps 152000.
+# Validation and the cards keep the 250-day window, so the numbers compare with enc_ln4pa.
+# Keep it if (docs/PLAN.md): the 250-day column on ZTF loses no more than 0.02 and the 1,000-day column
+# gains clearly on a sparse case. Compare with enc_ln4pa (on the same data).
+extends = "enc_ln4pa.toml"
+steps = 107200
+
+[data]
+windows = [100.0, 250.0, 500.0, 1000.0]
+lam_max = 2000.0
+
+[model]
+spectral_rel = 0.00025
