@@ -1,0 +1,17 @@
+# pred_a1: the predictor alone, at today's size, trained from random weights on a frozen encoder.
+# The test of the predictor (docs/PLAN.md, parking list -> decided 2026-12-14): the forecast and the
+# cross-survey prediction sit near a Fourier fit and far below what the decoder reads from the true target
+# (0.54 to 0.58 against 0.90 to 0.97 for a hidden band). Is the predictor too small (pred_a2, pred_a3), not
+# told enough (pred_a4), or only short of training? This run is the control for the last question: the same
+# predictor (width 192, 2 layers), all steps for itself, with targets that do not move.
+# The encoder, the projection and so the targets are those of the run given with --jepa-init (enc_ln4ka);
+# nothing on that side trains, so nothing can collapse. Read with the forecast cards on validation stars,
+# next to enc_ln4ka itself.
+#   sbatch --job-name=pred_a1 experiments/jobs/predictor.sh pred_a1
+extends = "enc_ln4ka.toml"
+wandb_group = "predictor"
+steps = 20000
+
+[jepa]
+freeze_encoder = true
+pred_fresh = true

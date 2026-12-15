@@ -122,7 +122,8 @@ REMOVED_OPTIONS = dict(
 VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_thin=0, view_keep_thin=0.12, star_pool="mean")
 #: The same for the tied target (``--target-tied``): a checkpoint without the flag resumes with it off.
 #: ``--target-input``: a checkpoint from before the flag resumes with "values" (the whole value row).
-TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, pred_norm="none")
+TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, pred_norm="none", pred_cond="none",
+                              freeze_encoder=False, pred_fresh=False)
 #: The same for how the training stars are drawn: a checkpoint from before these flags resumes with them off.
 DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None, class_balance=0.0)
 
@@ -243,6 +244,14 @@ def add_train_args(parser) -> None:
     g.add_argument("--pred-norm", choices=["none", "window"], default="none",
                    help="--target-tied: how the prediction error is scaled. none: as it is. window: divided by the variance of the "
                         "window's own targets, so every star counts the same whatever its amplitude (for --norm asinh)")
+    g.add_argument("--pred-cond", choices=["none", "mean"], default="none",
+                   help="what the predictor's query tokens are told besides their position. mean: the mean of the view's encoder "
+                        "outputs (one linear layer, zero at the start)")
+    g.add_argument("--freeze-encoder", action="store_true",
+                   help="with --jepa-init: only the predictor trains; the encoder, the projection and so the targets stay as loaded "
+                        "(a test of the predictor alone: nothing can collapse)")
+    g.add_argument("--pred-fresh", action="store_true",
+                   help="with --jepa-init: the predictor is not copied and starts from random weights, also at the same size")
     g.add_argument("--pred-hidden", action="store_true",
                    help="--jepa-no-ema with encoder targets: the prediction loss counts a point only for the views that did not keep it "
                         "(the tied target always does this)")
@@ -476,12 +485,18 @@ def build_model(args, ckpt, spec: TokenSpec, ladder: Ladder, fail: Callable) -> 
             **(dict(target_alone=True) if args.target_alone else {}),
             **(dict(target_stop=True) if args.target_stop else {}),
             **(dict(pred_norm=args.pred_norm) if args.pred_norm != "none" else {}),
+            **(dict(pred_cond=args.pred_cond) if args.pred_cond != "none" else {}),
         )  # fmt: skip
         if args.jepa_no_ema and (args.jepa_proj <= 0 or args.jepa_recon_weight > 0 or args.forecast_tail is not None):
             fail("--jepa-no-ema needs --jepa-proj > 0 and no reconstruction or forecast tail")
         if args.jepa_init:
             # args.jepa_init stays as given; an old "project/runs/..." value is read from experiments/runs
-            model.init_from_mae(torch.load(resolve_old_path(args.jepa_init), map_location="cpu", weights_only=False))
+            model.init_from_mae(torch.load(resolve_old_path(args.jepa_init), map_location="cpu", weights_only=False),
+                                **(dict(fresh_predictor=True) if args.pred_fresh else {}))
+        if (args.freeze_encoder or args.pred_fresh) and not args.jepa_init:
+            fail("--freeze-encoder and --pred-fresh need --jepa-init")
+        if args.freeze_encoder:
+            print(f"encoder frozen: {model.freeze_encoder():,} predictor weights train", flush=True)
     else:
         model = RoMAEForPreTraining(
             decoder=decoder,
