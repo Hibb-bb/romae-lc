@@ -29,7 +29,7 @@ def take(values, positions, order):
 
 
 def make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_drop, window, min_tokens=8,
-               keep_glob=None, n_thin=0, keep_thin=0.12):
+               keep_glob=None, n_thin=0, keep_thin=0.12, band_task=0.0):
     """Keep masks ``[(n_glob + n_loc + n_thin), b, n]`` of the views of one window batch, in that order.
 
     - Global views: the whole window, each real token kept with probability ``keep_glob`` (None: ``keep``).
@@ -41,7 +41,13 @@ def make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_dro
     Every view drops one band at random with probability ``band_drop``. A view with fewer than ``min_tokens``
     tokens takes ``min_tokens`` real tokens instead: random ones for a global or a thin view, the nearest to the
     stretch's centre for a local view. The thin views are drawn last, so the global and local views of a seed
-    are the same with and without them."""
+    are the same with and without them.
+
+    ``band_task``: with this probability a local view is instead the WHOLE window without one band: every real
+    point of the other bands, none of that band (the band of a random real point, so a band with more points
+    is taken more often). This is the question of the cross-survey card: see every band but one, predict that
+    one. A row whose other bands hold fewer than ``min_tokens`` points keeps its local view as drawn. With 0
+    nothing is drawn for it, so the views of a seed are unchanged."""
     b, n = pad.shape
     dev = pad.device
     real = ~pad
@@ -73,5 +79,11 @@ def make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_dro
         if few.any():
             near = torch.where(real, dist, torch.full_like(dist, 1e9)).argsort(1).argsort(1) < min_tokens
             kv = torch.where(few[:, None], near & real, kv)
+        if band_task > 0 and n_glob <= v < n_glob + n_loc:
+            task = torch.rand(b, device=dev) < band_task
+            one = torch.where(real, torch.rand(b, n, device=dev), torch.full((b, n), -1.0, device=dev)).argmax(1)
+            others = real & (positions[:, 1] != positions[:, 1].gather(1, one[:, None]))
+            task = task & (others.sum(1) >= min_tokens)
+            kv = torch.where(task[:, None], others, kv)
         out.append(kv)
     return torch.stack(out)

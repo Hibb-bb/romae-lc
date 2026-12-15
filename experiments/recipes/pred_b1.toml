@@ -1,0 +1,22 @@
+# pred_b1: the predictor of a trained run, trained on with the cross-survey question; the encoder is frozen.
+# The question (user, 2026-12-15): is the cross-survey prediction limited by what the encoder holds, or by
+# what training asked of the predictor? In training a predicting view is a stretch of 30 - 80 days with about
+# 15 % of the window's points (one band dropped in 1 view of 5). The card gives every point of the visible
+# bands over the whole window and hides a whole band: a context several times denser than any in training.
+# Here half of the predicting views are that question (band_task = 0.5). Only the predictor's weights train;
+# it starts from the trained predictor. No label is used. 10,000 steps.
+# If the cards rise clearly: the encoder held it and training did not ask. If not: the limit is the encoder's
+# state (for a noisy survey, the period it could not find).
+# Made for the three-survey run of enc_ln4k: INIT=.../enc_ln4k_union/mae.pt and the union data
+# (experiments/jobs/predictor.sh, then experiments/jobs/xsurvey_predict.sh on the result).
+# Report both rows in a table: as trained, and with the predictor adapted to the task.
+extends = "enc_ln4k.toml"
+wandb_group = "predictor"
+steps = 10000
+
+[train]
+class_balance = 0.0  # no label chooses the draws
+
+[jepa]
+freeze_encoder = true
+band_task = 0.5

@@ -32,6 +32,7 @@
 #   DATA   a data set with both surveys (default the new-split /projects/bfrf/data/PC_matches_v2/ZTF-ATLAS-ASASSN-min2)
 #   SPLIT  the split scored (default validation; test only once, at the end);  FIT  the split of the decoder stars (train)
 #   N_STARS  stars scored (default 0 = all);  TAG  added to the file name;  CARD_ARGS  extra flags for card_forecast
+#   PAIRS  only these pairs, by their names below (default all)
 set -uo pipefail
 export OMP_NUM_THREADS=8 PYTHONUNBUFFERED=1 HF_DATASETS_DISABLE_PROGRESS_BARS=1
 [ -d .venv ] || VENV=${VENV:-/projects/bfrf/hibb/romae-lc/.venv}
@@ -50,6 +51,7 @@ for r in "$@"; do
     common() { echo --ckpts "$ck" --data "$DATA" --split "$SPLIT" --fit-split "${FIT:-train}" --n-fit 1000 --n-stars ${N_STARS:-0} --stride 1.0 ${CARD_ARGS:-}; }
     pair() {  # pair TAG HIDE SEE...
         local tag=$1 hide=$2; shift 2
+        [ -n "${PAIRS:-}" ] && [[ " $PAIRS " != *" $tag "* ]] && return
         [ -s "$OUT/${name}_$tag.json" ] && { echo "===== $name: $tag exists, skipped"; return; }
         echo "===== $name: $tag (hide $hide, see $*)"
         python -m experiments.eval.card_forecast $(common) --hide-bands $hide --see-bands "$@" --out "$OUT/${name}_$tag.json" || st=$?
