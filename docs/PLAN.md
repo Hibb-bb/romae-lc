@@ -12,6 +12,163 @@ Both share the encoder and the spectral layer. A run that helps one paper is rep
 older period / phase plan, kept as history. Every item carries a status: **done**, **alive**
 (still the plan), **parked** (not wrong, not now), **dropped** (with the reason). Dates are absolute.
 
+## The ICML paper: how to write it (planned 2026-12-14)
+
+### The recipe is frozen after one last round
+
+Hard stop set by the user on 2026-12-14. The last round, on the other machine with the new split:
+`enc_ln4kp` (SIGReg over the batch), `enc_ln4kpa` (+ asinh), `enc_ln4kpaw` (+ `--pred-norm window`), read
+against `enc_ln4k` and `enc_ln4ka`. Then the recipe is picked from these and fixed, unless something fatal
+shows (collapse, NaN, a shortcut, a clear loss on a headline number beyond seed noise: about 0.05 on the
+forecast, about 0.015 on class F1). How the pick is made:
+
+1. SIGReg over the batch, unless `enc_ln4kp` is clearly worse than `enc_ln4k`.
+2. asinh with the loss per window (`enc_ln4kpaw`) if its forecast is within 0.05 of the standard scaling
+   and class F1 and period are not worse. Otherwise the standard scaling.
+3. Class balance and long windows: a soft no. Off in the base recipe; simple switches to try again with a
+   larger pretraining set.
+4. Synthetic stars: off. They belong to the period paper.
+
+Ideas that wait for later: the CLS bottleneck, group targets, flux input, the turning point of asinh.
+
+### Framing
+
+A world model of variable stars, with one general method lesson inside it. Not a pure method paper (one
+domain; the method parts are small one by one).
+
+- The star is the world. The surveys are sensors. The model holds a state from a few noisy points and
+  answers: what would this star look like at time t, in band b, seen by survey s?
+- The method lesson: when the predictor is told where to look (time, band), the target must not contain
+  what the predictor was told. Evidence: the failed `le` family and its diagnostics.
+- "World model" is defined by what the model does, each part with a test: (1) it builds a state from partial
+  observations; (2) it answers queries about times and bands it did not see, at any distance; (3) the state
+  is about the star, not the survey.
+- Say it before a reviewer does: nothing we do changes the star. The only action is the choice of the
+  observation (when, which band, which survey). It changes what is seen, not the world.
+
+The formal picture (a partly observed process whose actions only choose the observation):
+
+| Part | Usual world model | Ours |
+|---|---|---|
+| State change | `p(s' | s, a)` | `p(s' | s)`: runs by itself; for a periodic star only the phase moves |
+| Observation | `p(o | s)` | `p(o | s, a)` with a = (time, band, survey) |
+| Updating the belief | Bayes filter | the same filter, simpler: the action is not in the state change |
+| What an action is worth | reward from the changed world | information only: how much the next look narrows the belief |
+| "What if" questions | need a changed world, never seen | the same world under another look: other surveys did see it, so it can be checked |
+
+Two consequences for the writing. (a) Cross-survey prediction is a tested "what if" on the sensor, the only
+kind this field allows. (b) For a strictly periodic star the state is a fixed set of numbers and the model
+is close to a neural process (context points in, a function of time and band out). Cite that work and say
+what differs: prediction in latent space, a state that is reused for readouts, several surveys.
+
+Title: keep "world model" out of the title unless the planning task below is in the paper.
+
+### Wording and the setup section (agreed 2026-12-14)
+
+- **Terms.** `o = (m, sigma)` is a **measurement**. `q = (t, b, v)` (time, band, survey) is the
+  **measurement setting**. `p(o | s, q)` is the measurement model. Do not call `q` an action or a query.
+  Say once that one observation of a survey gives one measurement.
+- **A sentence to use in the paper:** "a world model where the action is a measurement".
+- **The setup is short** (about half a page), with no definitions, theorems or proofs. This is a model
+  paper: the math is just enough to carry the main concept, which is the contrast with control.
+  1. A population of dynamical processes, one per star. A hidden state `s_t` that changes by a law of its
+     own, `p(s' | s)`.
+  2. A survey sees the star at scattered times. A measurement `o` under a setting `q`, from `p(o | s_t, q)`.
+     A light curve is a set of pairs `(q_i, o_i)`.
+  3. The contrast, as a small table: control has `p(s' | s, a)` and `p(o | s)`; ours has `p(s' | s)` and
+     `p(o | s, q)`. In control the action changes the world. Here we only choose how to look.
+  4. The model: an encoder builds `z` from part of the light curve; a predictor answers for any setting,
+     `h(z, q)`, in latent space.
+- The periodic case is not part of the setup (one sentence with the data). Uneven sampling is described
+  with the data. The hidden Markov model is not named. Layer definitions go to the appendix.
+- The target rule is a design principle in words, after the model section, with one figure or table row
+  from the failed runs. No formal statement.
+
+### Claims and tasks
+
+| Claim | Task | Status |
+|---|---|---|
+| Answers queries | forecast the tail, fill a gap, fill a phase gap | have |
+| | accuracy against how far ahead | partly (bins by distance) |
+| | see one band, predict the other | to do, cheap |
+| | see one survey, predict what another measured | to do FIRST after the freeze: it decides the framing |
+| Holds a state | period (readout and peak), class with all and with few labels | have / partly |
+| | physical values from Gaia (`gaia_probe`) | have |
+| | find more like this one (nearest neighbours of the state; rare classes, flagged stars) | to do, cheap |
+| State is about the star | same star across surveys, with ceiling, wavelength-only and survey-only rows | have (fair table) |
+| | train on 1, 2, 3 surveys, test on an unseen one | to do |
+| Surprise | prediction error as a score for odd stars (the 140 flagged stars of the new split) | to do, cheap |
+| Stretch: planning | the model picks its next observation (the time where its two best periods disagree most) | only if time allows |
+
+Baselines: window mean, Fourier fit, ceiling (have); a Gaussian process; hand-made features; earlier
+light-curve models (Astromer, ROMAE): none of these earlier models runs here yet.
+
+### What the model gives a reader (contributions or features in the writing)
+
+Impact does not need a discovery. It needs a result checked against something the field already trusts, and
+a product people can use. Four results to aim for, nearest first:
+
+1. **It corrects a published catalogue.** Of 1,705 Cepheids the fine search disagrees with the catalogue
+   period for 95 (24 double, 19 half, 3 triple, 49 other). To do: show which period is right (fold the light
+   curves, check other surveys). A wrong Cepheid period is a wrong distance. No telescope time needed.
+2. **It predicts what another telescope saw.** ZTF in, the ASAS-SN measurements of the same star out. The
+   main surprise of the paper, and the same test as in the table above.
+3. **It reads physics that normally needs more data.** For example the metal content of an RR Lyrae star
+   from about 30 points, where the Fourier formula needs a few hundred. Checked against spectra and
+   against the formula.
+4. **It finds known rare objects again without being told**, and lists new ones of the same kind, checked
+   against archives.
+
+The product, released with the paper: the weights, and a catalogue with our period, class and state for
+every ZTF variable (the Chen catalogue has about 780,000).
+
+Science studies for later, not for this paper: a map from RR Lyrae metal content; eclipsing binary
+parameters with a simulator and the frozen state as the summary; Cepheids and the shape of the disc (the
+model does little of the work there).
+
+### Gaps to close
+
+1. "Label-free" is not fully true: the period layer is trained with the catalogue period. One run without
+   that loss (an ablation, allowed after the freeze), or the wording "no class labels".
+2. No single state vector: the tokens are averaged. State it; do not change the model.
+3. All our stars are periodic. One small test on stars that are not, or limit the claim.
+4. Seeds: three per table. Two seeds of `enc_ln4` differed by 0.05 on the forecast.
+5. The main risk: the forecast is modest (0.64 against 0.59 for a Fourier fit, ceiling near 0.87). If
+   cross-survey prediction is strong, the paper is a world model paper. If not, it leans on the state and
+   the survey groups and reads as a representation paper.
+
+### Outline (revised 2026-12-14 after a look at AION-1, the light-curve JEPA paper and StarEmbed)
+
+1. Introduction: the science problem first, then the ML gap. Contributions.
+2. Setup (half a page, see above).
+3. Model: encoder, period layer, predictor with a measurement setting, target, loss.
+4. What the target may contain: the rule in words, the failed family as evidence.
+5. Experiments, three parts, tasks under each: it predicts measurements / it holds a state / the state is
+   about the star. Includes few labels and the StarEmbed protocol (7 classes, ZTF g and r, 7:1:2 split,
+   four simple classifiers on the frozen output). Ablations are rows in these tables; the rest in the appendix.
+6. Applications: the catalogue corrections, the odd stars.
+7. Related work: light-curve models, JEPA and SIGReg, neural processes, active sensing.
+8. Limits (a named section) and conclusion: one prediction and not a range of futures; periodic stars
+   only; the state can be read but not edited; the period layer uses the catalogue period in training.
+
+Notes from the reading:
+- The light-curve JEPA paper (arXiv 2606.28446, AAAI 2027) has no predictor: three views (raw, periodogram,
+  folded at the Lomb-Scargle period), pulled together, with SIGReg. No forecast, no cross-survey test, and
+  its state cannot give the phase. It scores F1 in the mid 70s on StarEmbed: run our readout under that protocol.
+- AION-1 has a subsection on survey-to-survey transfer in embedding space. Read it and say how ours differs.
+- Forecast: a tuned Fourier fit with the catalogue period reaches 0.71 within 2 errors (`forecast_ceiling`,
+  validation, old split), above our 0.64. To do: score against the number of visible points, and give the
+  Fourier fit the same period as the model.
+
+### Order of work after the freeze
+
+1. Cross-survey prediction with the models we have (decides the framing).
+2. Three seeds of the final recipe on ZTF; the union run without class balance.
+3. The survey test (1, 2, 3 surveys; unseen CSS) and the fair table.
+4. The cheap tasks: other band, nearest neighbours, surprise.
+5. The Cepheid check (result 1); then result 3 if time allows.
+6. Baselines from earlier models.
+
 ## ICML plan (agreed 2026-11-03)
 
 ### Goal
