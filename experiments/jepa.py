@@ -203,6 +203,7 @@ class TokenJEPA(nn.Module):
         target_stop: bool = False,
         pred_norm: str = "none",
         pred_cond: str = "none",
+        target_eps: float = 1e-8,
     ):
         super().__init__()
         d = encoder["d_model"] if isinstance(encoder, dict) else encoder.d_model
@@ -277,6 +278,16 @@ class TokenJEPA(nn.Module):
         # training. So the prediction loss cannot shrink the targets to one point. SIGReg alone did not stop
         # that: its gradient vanishes when the spread is near 0 (runs enc_lm1, enc_lms1, enc_lm2).
         self.target_norm = bool(target_norm)
+        # target_eps: the constant added to the batch variance before the division. With 1e-8 (every run up to
+        # enc_ln4pa_union) the standardisation is not exact while the raw targets are that small, which they are at
+        # the start of training: the prediction loss can then shrink the targets, and the gradient is large
+        # (clipped, so the predictor gets almost nothing). Every run dipped there in its first 600 steps (target
+        # spread 0.72 to 0.99); enc_ln4pa_union did not come back and ended with constant targets (raw variance
+        # 5e-18, pred_r2 never above 0). A value far below the raw variance (1e-30) makes the result spread 1
+        # from the first step; the division is then done in float64.
+        self.target_eps = float(target_eps)
+        if not self.target_eps > 0:
+            raise ValueError(f"target_eps must be positive, got {target_eps!r}")
         if self.target_norm and not (self.target_tied or target_alone):
             raise ValueError("target_norm needs the tied target or the lone-point target (target_tied or target_alone)")
         # target_err (encoder targets only, so not with target_tied): "zero" = the targets come from one more
@@ -356,6 +367,7 @@ class TokenJEPA(nn.Module):
                     **({"target_tied": True} if self.target_tied else {}),
                     **({"target_input": self.target_input} if self.target_input != "values" else {}),
                     **({"target_norm": True} if self.target_norm else {}),
+                    **({"target_eps": self.target_eps} if self.target_eps != 1e-8 else {}),
                     **({"target_err": self.target_err} if self.target_err != "log" else {}),
                     **({"sig_group": self.sig_group} if self.sig_group != "batch" else {}),
                     **({"pred_hidden": True} if self.pred_hidden else {}),
@@ -536,7 +548,9 @@ class TokenJEPA(nn.Module):
                         self.tied_var.lerp_(var.detach(), 0.01)
             else:
                 mean, var = self.tied_mean, self.tied_var
-            return (t - mean) / (var + 1e-8).sqrt()
+            if self.target_eps == 1e-8:
+                return (t - mean) / (var + 1e-8).sqrt()
+            return ((t.double() - mean.double()) / (var.double() + self.target_eps).sqrt()).float()
 
     def _decode(self, x_enc, v_pos, v_pad, q_pos, q_pad, f=None):
         """The predictor: encoder outputs (CLS included) plus a mask token at each query position, with the
@@ -666,7 +680,7 @@ def window_variance(T: torch.Tensor, pad: torch.Tensor, floor: float = WINDOW_VA
 
 def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob=2, n_loc=4, keep=0.15,
                   local_span=(30.0, 80.0), band_drop=0.2, window=250.0, sig_max_n=4096, keep_glob=None, n_thin=0,
-                  keep_thin=0.12, predict="all"):
+                  keep_thin=0.12, predict="all", band_task=0.0):
     """The no-EMA multi-view loss (LeJEPA at the token level). Returns ``(pred, sigreg, spectral_aux, stats, star)``;
     the caller weights them. ``periods [b]`` (training-time catalogue period) feeds the spectral aux loss on the
     global views; the phase rope uses the encoder's own frequency from the first global view.
@@ -679,6 +693,7 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
     - ``keep_glob``: the keep rate of the global views (None: ``keep``, as for the local views).
     - ``predict``: ``"all"``: every view predicts the targets. ``"local"``: only the local views predict, and
       the global views only give the targets. The prediction loss is a mean over the views that predict.
+    - ``band_task``: the chance that a local view is the whole window without one band (:func:`make_views`).
     - ``n_thin``, ``keep_thin``: thin views (:func:`experiments.views.make_views`). The encoder encodes them, and
       they add rows to the star-level term. They are not targets, the predictor never sees them, and their
       tokens are not in the token SIGReg. They need the star-level head.
@@ -707,7 +722,7 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
     ts = enc.spectral.time_scale if enc.spectral is not None else 1.0
     t_days = (positions[:, 0].float() - 1.0) * ts
     keeps = make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_drop, window,
-                       keep_glob=keep_glob, n_thin=n_thin, keep_thin=keep_thin)
+                       keep_glob=keep_glob, n_thin=n_thin, keep_thin=keep_thin, band_task=band_task)
     V = n_glob + n_loc  # the views of the token-level loss; the thin views come after them in ``keeps``
 
     def encode(kv, vals_in=None):  # kv [m, b, n] -> per view-row packed outputs

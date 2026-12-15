@@ -429,7 +429,7 @@ def test_recipes():
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
     assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, pred_norm="none",
-                                                 pred_cond="none", freeze_encoder=False, pred_fresh=False)
+                                                 pred_cond="none", freeze_encoder=False, pred_fresh=False, target_eps=1e-8)
 
 
 def test_target_tied_needs_no_ema(capsys):
@@ -1342,3 +1342,61 @@ def test_pred_cond_starts_as_the_plain_predictor(frozen_base):
     with torch.no_grad():
         a, b = plain._decode(x, pos, pad, qpos, qpad, f), cond._decode(x, pos, pad, qpos, qpad, f)
     assert torch.allclose(a, b, atol=1e-6)
+
+
+def test_target_eps_makes_the_standardisation_exact_for_tiny_targets(frozen_base):
+    """Raw targets of size 1e-5 (variance 1e-10, below the old constant 1e-8): the old form gives spread 0.1, so
+    the prediction loss can shrink the targets; with target_eps = 1e-30 the spread is 1. Old recipes keep 1e-8."""
+    enc, _ = load_encoder(str(frozen_base / "mae.pt"), "cpu")
+    old = enc.model
+    assert old.target_eps == 1e-8 and "target_eps" not in old.jepa_hparams
+    new = jepa.TokenJEPA(**old.hparams, decoder=old.dec_cfg, mask_ratio=old.mask_ratio, **dict(old.jepa_hparams, target_eps=1e-30))
+    assert new.jepa_hparams["target_eps"] == 1e-30
+    torch.manual_seed(0)
+    t = 0.004 + 1e-5 * torch.randn(8, 50, old.proj_dim)
+    pad = torch.zeros(8, 50, dtype=torch.bool)
+    old.train(), new.train()
+    a, b = old._standardise(t, pad), new._standardise(t, pad)
+    assert 0.05 < float(a.std()) < 0.2 and abs(float(b.std()) - 1.0) < 0.01
+    big = torch.randn(8, 50, old.proj_dim)  # targets of normal size: the two forms agree
+    assert torch.allclose(old._standardise(big, pad), new._standardise(big, pad), atol=1e-5)
+
+
+def test_band_task_view_is_the_whole_window_without_one_band():
+    from experiments.views import make_views
+
+    b, n = 6, 60
+    g = torch.Generator().manual_seed(1)
+    t = torch.sort(torch.rand(b, n, generator=g) * 250.0, dim=1).values
+    band = torch.randint(0, 3, (b, n), generator=g).float()
+    band[5] = 0.0  # one row with a single band: it has no other band to see, so it keeps its local view
+    positions = torch.stack([t / 250.0 + 1.0, band], 1)
+    pad = torch.zeros(b, n, dtype=torch.bool)
+    pad[:, 50:] = True
+    args = (t, positions, pad, 2, 2, 0.15, (30.0, 80.0), 0.2, 250.0)
+    torch.manual_seed(0)
+    old = make_views(*args)
+    torch.manual_seed(0)
+    assert torch.equal(old, make_views(*args, band_task=0.0))  # off: the same views
+    torch.manual_seed(0)
+    new = make_views(*args, band_task=1.0)
+    assert torch.equal(new[0], old[0])  # the first global view is drawn before any band-task draw
+    for v in (2, 3):
+        for r in range(5):
+            seen = set(band[r][new[v, r]].tolist())
+            hidden = set(band[r][~pad[r]].tolist()) - seen
+            assert len(hidden) == 1  # exactly one band is missing from the view
+            assert int(new[v, r].sum()) == int(((band[r] != next(iter(hidden))) & ~pad[r]).sum())  # and every other real point is in
+        assert not new[v, 5, 50:].any() and int(new[v, 5].sum()) < 50  # the one-band row: a local view as before
+
+
+def test_band_task_recipe_trains_only_the_predictor(frozen_base, tmp_path):
+    out = tmp_path / "pred_b1"
+    train.main(["--recipe", str(RECIPES / "pred_b1.toml")] + TOY + ["--steps", "3", "--out", str(out), "--jepa-init", str(frozen_base / "mae.pt")])
+    enc, _ = load_encoder(str(out / "mae.pt"), "cpu")
+    m = enc.model
+    base, new = _state(frozen_base), _state(out)
+    rest = [k for k in new if not m.is_predictor(k) and not m.is_predictor(k.replace("target.", "context.", 1))]
+    pred = [k for k in new if m.is_predictor(k)]
+    assert all(torch.equal(base[k], new[k]) for k in rest) and any(not torch.equal(base[k], new[k]) for k in pred)
+    assert all(torch.isfinite(torch.tensor(r["loss"])) for r in rows(out, "train"))

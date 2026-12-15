@@ -22,7 +22,7 @@ set -uo pipefail
 export HF_DATASETS_DISABLE_PROGRESS_BARS=1 OMP_NUM_THREADS=8 PYTHONUNBUFFERED=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 [ -d .venv ] || VENV=${VENV:-/projects/bfrf/hibb/romae-lc/.venv}
 source "${VENV:-.venv}/bin/activate"
-NAME=${1:?a recipe name: pred_a1 .. pred_a4}; shift
+NAME=${1:?a recipe name: pred_a1 .. pred_a4, pred_b1}; shift
 INIT=${INIT:-/work/hdd/bfrf/hibb/scratch/hf_runs/enc_ln4ka/mae.pt}
 DATA=${DATA:-/projects/bfrf/data/PC_matches_v2/ZTFxPC}
 OUT=${OUT:-experiments/runs/$NAME}
@@ -46,5 +46,11 @@ cards() {  # cards TAG CKPT
 }
 [ "${BASE:-0}" = 1 ] && cards "$(basename "$(dirname "$INIT")")" "$INIT"
 cards "$NAME" "$OUT/mae.pt"
+# XSURVEY=1: the six cross-survey pairs too (experiments/jobs/xsurvey_predict.sh; its DATA is XDATA here, default
+# the min2 set), for the run and, with BASE=1, for INIT. pred_b1 is read from these.
+if [ "${XSURVEY:-0}" = 1 ]; then
+    xs=("$OUT/mae.pt"); [ "${BASE:-0}" = 1 ] && xs=("$INIT" "${xs[@]}")
+    DATA=${XDATA:-/projects/bfrf/data/PC_matches_v2/ZTF-ATLAS-ASASSN-min2} bash experiments/jobs/xsurvey_predict.sh "${xs[@]}" || st=$?
+fi
 echo "exit $st"
 exit $st

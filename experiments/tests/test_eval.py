@@ -150,3 +150,21 @@ def test_band_mode_hide_share_is_the_same_band_reference():
     rec = lambda n: Record(t=np.arange(n, dtype=np.float32), y=np.zeros(n, np.float32), err=np.ones(n, np.float32), band=np.full(n, g), label=0, period=1.0)
     out = band_records({"validation": [rec(40), rec(20), rec(1)]}, ("validation",), m, spec, 16)
     assert [r.n for r in out["validation"]] == [40]  # 20 points leave 10 visible, fewer than 16
+
+
+def test_explained_share_is_0_for_the_window_mean_and_1_at_the_noise_limit():
+    from experiments.eval.card_forecast import explained
+
+    rng = np.random.default_rng(0)
+    n = 200000
+    sig = rng.uniform(0.01, 0.2, n)  # errors of very different size: the share must not depend on them
+    truth = rng.normal(0, 0.5, n)  # the true curve around the window mean (0)
+    y = truth + sig * rng.normal(size=n)  # what was measured
+    zb = (0.0 - y) / sig
+    assert abs(explained(zb, zb)["explained"]) < 1e-9  # the window mean itself
+    assert abs(explained((truth - y) / sig, zb)["explained"] - 1.0) < 0.01  # the true curve: right up to the noise
+    assert explained((y - y) / sig, zb)["explained"] > 1.0  # the measured value itself: only a row that has seen it
+    half = explained((0.5 * truth - y) / sig, zb)["explained"]
+    assert 0.2 < half < 0.9
+    # ten times larger stated errors and ten times larger misses: the same share
+    assert abs(explained((truth * 10 - (truth * 10 + 10 * sig * rng.normal(size=n))) / (10 * sig), (0 - (truth * 10 + 10 * sig * rng.normal(size=n))) / (10 * sig))["explained"] - 1.0) < 0.02

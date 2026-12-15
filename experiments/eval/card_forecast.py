@@ -255,6 +255,23 @@ def collect(model, ds, spec, window, recs, mode, dev):
     return Hn, W
 
 
+Z_CLIP = 5.0  # a miss counts at most as 5 errors in the explained share, so that a few bad points do not decide it
+
+
+def explained(z: np.ndarray, z_base: np.ndarray) -> dict:
+    """The share of the explainable variation, from the misses in units of the stated error.
+
+    ``chi2 = mean(min(z^2, 25))``. The window mean has ``chi2_base``. A prediction that is right up to the noise of
+    the hidden point has 1, since nobody can know that noise. ``explained = (chi2_base - chi2) / (chi2_base - 1)``:
+    0 = the window mean, 1 = as good as the noise allows; above 1 = the row has seen the hidden value itself (the
+    ceiling row). The ratio does not depend on how strict a survey's errors are, so surveys can be compared.
+    ``mae_ratio``: the mean absolute miss over that of the window mean (below 1 = better; no error bars used)."""
+    if len(z) == 0:
+        return dict(explained=float("nan"), chi2=float("nan"), chi2_base=float("nan"))
+    c, cb = float(np.mean(np.minimum(z**2, Z_CLIP**2))), float(np.mean(np.minimum(z_base**2, Z_CLIP**2)))
+    return dict(explained=(cb - c) / (cb - 1.0) if cb > 1.0 else float("nan"), chi2=c, chi2_base=cb)
+
+
 def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None):
     """Fit the latent decoder on the tokens of the ``star_train`` stars and score every row on the others."""
     from sklearn.neural_network import MLPRegressor
@@ -274,6 +291,7 @@ def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None):
             "target latent [mlp] (ceiling)": mlp.predict(sc.transform(Hn["target"][idx])),
             "window mean": np.array([W["m"][w].mean() for w in win[idx]])})
     four, four_c = np.empty(len(idx)), np.empty(len(idx))
+    near, noise = np.empty(len(idx)), np.empty(len(idx))  # band mode: the raw visible point nearest in time; the visible noise
     wi = win[idx]
     for w in np.unique(wi):  # one fit per window, evaluated at all its scored tokens
         sel = np.flatnonzero(wi == w)
@@ -284,15 +302,26 @@ def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None):
         tq = t[idx[sel]]
         four[sel] = fourier_forecast(tw, mw, sw, fw, tq, K) if np.isfinite(fw) else mw.mean()
         four_c[sel] = fourier_forecast(tw, mw, sw, fc, tq, K) if np.isfinite(fc) else mw.mean()
+        if mode.bands:
+            near[sel] = mw[np.abs(tq[:, None] - tw[None, :]).argmin(1)]
+            noise[sel] = np.median(sw) / max(float(np.std(mw)), 1e-6)
     rows[f"Fourier fit ({K} harmonics, f of the window)"] = four
     rows[f"Fourier fit ({K} harmonics, catalogue f)"] = four_c
+    if mode.bands:  # what the visible survey measured itself, taken as the answer: the raw point nearest in time
+        rows["nearest visible point (raw)"] = near
     yj, sj, dtj = m[idx], sig[idx], dt[idx]
     out = {}
+    zb = (rows["window mean"] - yj) / sj
+    mae_b = float(np.mean(np.abs(rows["window mean"] - yj)))
     for name, yhat in rows.items():
         z = (yhat - yj) / sj
         out[name] = dict(all=zstats(z), **{f"dt {lo:g}-{hi:g} d": zstats(z[(dtj >= lo) & (dtj < hi)]) for lo, hi in mode.dt_bins})
+        out[name]["all"].update(explained(z, zb), mae_ratio=float(np.mean(np.abs(yhat - yj))) / max(mae_b, 1e-12))
+        for lo, hi in mode.dt_bins:
+            sel = (dtj >= lo) & (dtj < hi)
+            out[name][f"dt {lo:g}-{hi:g} d"].update(explained(z[sel], zb[sel]))
         r = out[name]["all"]
-        print(f"[{label}] {name:44s} median|z| {r['median_abs_z']:.2f}  |z|<1 {r['within_1']:.3f}  |z|<2 {r['within_2']:.3f}  mean z {r['mean_z']:+.2f} | |z|<2 by gap "
+        print(f"[{label}] {name:44s} explained {r['explained']:+.3f}  mae ratio {r['mae_ratio']:.3f}  median|z| {r['median_abs_z']:.2f}  |z|<1 {r['within_1']:.3f}  |z|<2 {r['within_2']:.3f}  mean z {r['mean_z']:+.2f} | |z|<2 by gap "
               + "  ".join(f"{k} {v['within_2']:.3f}" for k, v in out[name].items() if k != "all"), flush=True)
     v_t = float(np.mean(np.var(Hn["target"][idx], 0)))
     out["latent_err_over_var"] = float(np.mean((Hn["pred"][idx] - Hn["target"][idx]) ** 2) / v_t)
@@ -306,15 +335,22 @@ def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None):
     print(f"[{label}] latent error / target variance {out['latent_err_over_var']:.3f} | within 2 sigma by class, {MAIN[0]}: "
           + ", ".join(f"{c} {v['within_2']:.2f}" for c, v in list(out["by_class"][MAIN[0]].items())[:8]), flush=True)
     out["by_density"] = {}
-    for key, v in (("context tokens", Hn["nctx"][idx]), (mode.local, Hn["n30"][idx])):
+    groups = [("context tokens", Hn["nctx"][idx]), (mode.local, Hn["n30"][idx])]
+    shown = MAIN + [f"Fourier fit ({K} harmonics, f of the window)"]
+    if mode.bands:  # how noisy the visible survey is for this star: its median error over the spread of its points
+        groups.append(("noise of the visible points (median error / spread)", noise))
+        shown = shown + [f"Fourier fit ({K} harmonics, catalogue f)", "nearest visible point (raw)", "window mean"]
+    for key, v in groups:
         qb = np.clip(np.searchsorted(np.quantile(v, [0.2, 0.4, 0.6, 0.8]), v, side="right"), 0, 4)
         out["by_density"][key] = {}
-        for name in MAIN + [f"Fourier fit ({K} harmonics, f of the window)"]:
-            az = np.abs((rows[name] - yj) / sj)
+        for name in shown:
+            zz = (rows[name] - yj) / sj
+            az = np.abs(zz)
             out["by_density"][key][name] = {f"quintile {b + 1}": dict(n=int((qb == b).sum()), median=float(np.median(v[qb == b])),
-                                                                     within_2=float(np.mean(az[qb == b] < 2))) for b in range(5)}
+                                                                     within_2=float(np.mean(az[qb == b] < 2)),
+                                                                     explained=explained(zz[qb == b], zb[qb == b])["explained"]) for b in range(5)}
         print(f"[{label}] within 2 sigma by quintile of {key} (medians "
-              + ", ".join(f"{x['median']:.0f}" for x in out["by_density"][key][MAIN[0]].values()) + "): "
+              + ", ".join(f"{x['median']:.2g}" for x in out["by_density"][key][MAIN[0]].values()) + "): "
               + " | ".join(f"{nm[:22]} " + " ".join(f"{x['within_2']:.2f}" for x in d.values()) for nm, d in out["by_density"][key].items()), flush=True)
     out["n"], out["gap_median_days"] = int(len(idx)), float(np.median(dtj))
     if save_npz:

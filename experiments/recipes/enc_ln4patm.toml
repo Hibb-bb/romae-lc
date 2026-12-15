@@ -1,0 +1,8 @@
+# enc_ln4patm: enc_ln4pat with the cross-survey question in training: a quarter of the predicting views are
+# the whole window without one band (band_task = 0.25). See pred_b1 for the question. Here the encoder
+# trains too, so it can learn to hold what the question needs. Compare with enc_ln4pat on the same data:
+# the six pairs of experiments/jobs/xsurvey_predict.sh, and class and period (they must not fall).
+extends = "enc_ln4pat.toml"
+
+[jepa]
+band_task = 0.25

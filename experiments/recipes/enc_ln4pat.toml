@@ -1,0 +1,19 @@
+# enc_ln4pat: enc_ln4pa with the exact standardisation of the targets (target_eps = 1e-30). The base of the
+# final recipe after the collapse of enc_ln4pa_union (2026-12-15).
+# What went wrong there: the targets are standardised in every batch, (t - mean) / sqrt(var + 1e-8). At the
+# start of training the raw variance of the targets is about 1e-8, so the constant counts: the result has a
+# spread below 1 (every run dipped to 0.72 - 0.99 in its first 600 steps), the prediction loss can then lower
+# itself by shrinking the targets, and the gradient is large (norm 500 - 1,200 against 3.5 in a healthy run;
+# clipped to 1, so the predictor gets almost nothing). The other runs came out of it within about 1,000 steps.
+# enc_ln4pa_union did not: its predictor never passed pred_r2 = 0, and the targets shrank to a constant over
+# the run (raw variance 5e-18 at the end; forecast cards 0.03 - 0.05, a quarter of the window mean). The loss
+# fell smoothly all the way (5.6 -> 1.9), so only the target spread and pred_r2 show it. The class probe was
+# still the best so far (0.702): the encoder was trained by the other terms.
+# The change: a constant far below any raw variance, so the targets have spread 1 from the first step.
+# Read every run by "target std" (must be 1) and "pred r2" (must rise above 0 within 3,000 steps); train.py
+# prints both in every line and warns after step 3,000.
+# Three-survey run: --data .../ZTF-ATLAS-ASASSN-union --steps 76000 --out experiments/runs/enc_ln4pat_union
+extends = "enc_ln4pa.toml"
+
+[jepa]
+target_eps = 1e-30

@@ -1,0 +1,8 @@
+# enc_ln4pact: enc_ln4pac (training windows of 100, 250, 500 and 1,000 days, twice the steps) with the exact
+# standardisation of the targets of enc_ln4pat. enc_ln4pac_union was on the path of enc_ln4pa_union (target
+# spread 0.27 and falling at step 26,900, pred_r2 below 0) and was cancelled. Compare with enc_ln4pat on the
+# same data. Three-survey run: --data .../ZTF-ATLAS-ASASSN-union --steps 152000.
+extends = "enc_ln4pac.toml"
+
+[jepa]
+target_eps = 1e-30

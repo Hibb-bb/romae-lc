@@ -123,7 +123,7 @@ VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_th
 #: The same for the tied target (``--target-tied``): a checkpoint without the flag resumes with it off.
 #: ``--target-input``: a checkpoint from before the flag resumes with "values" (the whole value row).
 TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, pred_norm="none", pred_cond="none",
-                              freeze_encoder=False, pred_fresh=False)
+                              freeze_encoder=False, pred_fresh=False, target_eps=1e-8)
 #: The same for how the training stars are drawn: a checkpoint from before these flags resumes with them off.
 DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None, class_balance=0.0)
 
@@ -216,6 +216,9 @@ def add_train_args(parser) -> None:
     g.add_argument("--view-keep", type=float, default=0.15, help="--jepa-no-ema: share of the window's tokens in each view")
     g.add_argument("--local-span", type=float, nargs=2, default=(30.0, 80.0), metavar=("LO", "HI"), help="--jepa-no-ema: local view length, days")
     g.add_argument("--band-drop", type=float, default=0.2, help="--jepa-no-ema: chance that a view drops one band")
+    g.add_argument("--band-task", type=float, default=0.0,
+                   help="--jepa-no-ema: chance that a local view is the whole window without one band (all points of the other "
+                        "bands, none of that one). The question of the cross-survey card, asked in training")
     g.add_argument("--view-keep-global", type=float, default=None, help="--jepa-no-ema: keep rate of the global views (default: --view-keep)")
     g.add_argument("--views-predict", choices=["all", "local"], default="all",
                    help="--jepa-no-ema: which views predict the targets. local = only the local views; the global views then only give the targets")
@@ -238,6 +241,9 @@ def add_train_args(parser) -> None:
                         "embed: no target network: the model's own input layer on the magnitude alone, then the projection head of the prediction")
     g.add_argument("--target-norm", action="store_true",
                    help="--target-tied: standardise the targets (mean 0, std 1) with the statistics of the batch, so the prediction loss cannot shrink them to one point")
+    g.add_argument("--target-eps", type=float, default=1e-8,
+                   help="--target-norm: the constant added to the batch variance of the targets before the division. 1e-8 let the "
+                        "targets shrink to a constant when the run started badly (enc_ln4pa_union); 1e-30 makes the standardisation exact")
     g.add_argument("--sig-group", choices=["batch", "window"], default="batch",
                    help="--jepa-no-ema: what SIGReg compares. batch: all points of the batch, pooled. "
                         "window: the targets inside one window (one star), each window by itself")
@@ -479,6 +485,7 @@ def build_model(args, ckpt, spec: TokenSpec, ladder: Ladder, fail: Callable) -> 
             **(dict(target_tied=True) if args.target_tied else {}),
             **(dict(target_input=args.target_input) if args.target_input != "values" else {}),
             **(dict(target_norm=True) if args.target_norm else {}),
+            **(dict(target_eps=args.target_eps) if args.target_eps != 1e-8 else {}),
             **(dict(target_err=args.target_err) if args.target_err != "log" else {}),
             **(dict(sig_group=args.sig_group) if args.sig_group != "batch" else {}),
             **(dict(pred_hidden=True) if args.pred_hidden else {}),
@@ -608,7 +615,7 @@ def views_loss(run: Run, frames, periods_rows=None) -> torch.Tensor:
     l_pred, l_sig, l_aux, st_, star = forward_views(
         run.model, values_, positions_, pad_, periods_rows.to(run.dev) if periods_rows is not None else None, args.views[0], args.views[1],
         args.view_keep, args.local_span, args.band_drop, args.window,
-        keep_glob=args.view_keep_global, n_thin=args.views_thin, keep_thin=args.view_keep_thin, predict=args.views_predict)  # fmt: skip
+        keep_glob=args.view_keep_global, n_thin=args.views_thin, keep_thin=args.view_keep_thin, predict=args.views_predict, band_task=args.band_task)  # fmt: skip
     loss_t = (1 - args.sig_lambda) * l_pred + args.sig_lambda * l_sig
     if l_aux is not None and args.spectral_aux > 0:
         loss_t = loss_t + args.spectral_aux * l_aux
@@ -677,11 +684,18 @@ def log_train(run: Run, loss: float, rate: float, timer: StepTimer) -> None:
     lr = run.sched.get_last_lr()[0]
     perf, gpu = timer.report(), gpu_stats(run.dev)
     timer.reset()
+    aux = {k: float(np.mean(v)) for k, v in run.aux_stats.items() if v}
+    tstd, r2 = next((v for k, v in aux.items() if k.endswith("tied_std")), None), next((v for k, v in aux.items() if k.endswith("pred_r2")), None)
+    health = "" if tstd is None else f"  target std {tstd:.3f}  pred r2 {r2 if r2 is not None else float('nan'):+.3f}"
     print(
         f"step {run.step:6d}  loss {loss:.4f}  lr {lr:.2e}  {rate:.3f} s/step"
-        f"  (data {perf['data_frac']:.0%}, gpu {gpu.get('gpu_util', float('nan')):.0f}%)",
+        f"  (data {perf['data_frac']:.0%}, gpu {gpu.get('gpu_util', float('nan')):.0f}%)" + health,
         flush=True,
     )
+    # A falling loss does not show a collapse (enc_ln4pa_union: loss 5.6 -> 1.9 with constant targets). These two do.
+    if tstd is not None and run.step >= 3000 and (tstd < 0.9 or (r2 is not None and r2 <= 0.0)):
+        print(f"WARNING step {run.step}: the targets or the predictor look collapsed (target std {tstd:.3f}, should be 1; "
+              f"pred r2 {r2 if r2 is not None else float('nan'):+.3f}, should be above 0). The loss does not show this.", flush=True)
     run.log.write(
         kind="train",
         step=run.step,
