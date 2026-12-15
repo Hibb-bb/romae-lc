@@ -18,7 +18,12 @@
 # RUN is a run name under experiments/runs, or the path of a checkpoint (.../NAME/mae.pt).
 # -> experiments/results/elasticc/RUN_{ugrizY,gr}/  (features, info.json, few_all/, few_periodic/)
 #
+# The data: a folder with train.parquet and test.parquet (the cleaned ELAsTiCC tables), by default
+# /projects/bfrf/ELAsTiCC. On another machine:  ELASTICC_DATA_ROOT=/path/to/ELAsTiCC sbatch ... elasticc.sh RUN
+# The #SBATCH lines above are for the GH200 cluster; on another cluster change the account and partition.
+#
 # Settings (environment):
+#   ELASTICC_DATA_ROOT  the data folder (see above)
 #   PER_CLASS   stars per class, train and test (default "2000 2000")
 #   FEATS_ARGS  extra flags for elasticc_feats;  FEW_ARGS  extra flags for few_label
 #   VENV        the python environment

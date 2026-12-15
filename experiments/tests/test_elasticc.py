@@ -50,3 +50,19 @@ def test_record_is_grouped_by_band_sorted_in_time_and_starts_at_zero():
 def test_the_lsst_bands_have_wavelengths():
     assert list(ef.WAVELENGTHS) == list(ef.BANDS) and ef.WAVELENGTHS["g"] < ef.WAVELENGTHS["r"] < ef.WAVELENGTHS["Y"]
     assert set(ef.PERIODIC) < set(ef.VARIABLE)
+
+
+def test_the_data_folder_comes_from_the_environment_and_a_missing_one_is_named(tmp_path, monkeypatch):
+    import importlib
+
+    import pytest
+
+    monkeypatch.setenv("ELASTICC_DATA_ROOT", str(tmp_path) + "/")
+    try:
+        assert importlib.reload(ef).ROOT == str(tmp_path)
+        with pytest.raises(SystemExit, match="ELASTICC_DATA_ROOT"):
+            ef.main(["--ckpt", "none.pt", "--out", str(tmp_path / "out"), "--device", "cpu"])
+    finally:
+        monkeypatch.delenv("ELASTICC_DATA_ROOT")
+        importlib.reload(ef)
+    assert ef.ROOT == "/projects/bfrf/ELAsTiCC"

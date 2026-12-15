@@ -20,6 +20,12 @@ and the error ``2.5 / ln(10) * FLUXCALERR / total``. A point is dropped when its
 (PHOTFLAG bit 1024), or when the band has no reference brightness. The reference brightness is a column of
 the simulation. For a real survey it is measured on the reference image, so using it is fair, but say so.
 
+Where the data are. The reader expects a folder with ``train.parquet`` and ``test.parquet`` (the cleaned
+ELAsTiCC tables: one row per object, with ``SNID``, ``ELASTICC_class``, the list columns ``MJD``, ``FLUXCAL``,
+``FLUXCALERR``, ``BAND``, ``PHOTFLAG`` and the six ``SIM_TEMPLATEMAG_<band>``). The default is
+``/projects/bfrf/ELAsTiCC``. On another machine: ``export ELASTICC_DATA_ROOT=/path/to/ELAsTiCC``, or give
+``--root /path/to/ELAsTiCC`` (the flag wins). ``val.parquet`` is not needed.
+
 ``SIM_MAGOBS`` (the true brightness without noise) is never read: :data:`COLUMNS` is the whole list.
 
 The bands go to the encoder as wavelengths (the LSST table replaces the checkpoint's band table), the
@@ -29,7 +35,7 @@ scaling is the checkpoint's. ``--bands g r`` keeps the two bands the encoder kno
 """
 from __future__ import annotations
 
-import argparse, time
+import argparse, os, time
 from dataclasses import replace
 from pathlib import Path
 
@@ -40,7 +46,8 @@ from torch.utils.data import DataLoader
 from src import Record, normalize
 from src.tokenize import BAND_WAVELENGTHS_NM
 
-ROOT = "/projects/bfrf/ELAsTiCC"
+#: The folder with train.parquet and test.parquet. On another machine: ``export ELASTICC_DATA_ROOT=/path``.
+ROOT = os.environ.get("ELASTICC_DATA_ROOT", "/projects/bfrf/ELAsTiCC").rstrip("/")
 BANDS = ("u", "g", "r", "i", "z", "Y")
 WAVELENGTHS = {b: BAND_WAVELENGTHS_NM["LSST_" + b.lower()] for b in BANDS}
 #: the classes of ELAsTiCC that are variable stars. The first four are periodic.
@@ -155,7 +162,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ckpt", required=True, help="the encoder checkpoint (mae.pt)")
     p.add_argument("--out", required=True, help="folder; mean/ and hand/ are written there")
-    p.add_argument("--root", default=ROOT, help="folder with train.parquet and test.parquet")
+    p.add_argument("--root", default=ROOT, help="folder with train.parquet and test.parquet (default: $ELASTICC_DATA_ROOT, else /projects/bfrf/ELAsTiCC)")
     p.add_argument("--classes", nargs="+", default=list(VARIABLE), help=f"default the variable stars: {' '.join(VARIABLE)}")
     p.add_argument("--bands", nargs="+", default=list(BANDS), choices=BANDS, help="keep only these LSST bands")
     p.add_argument("--max-per-class", type=int, nargs=2, default=[2000, 2000], metavar=("TRAIN", "TEST"), help="stars per class; 0 = all")
@@ -166,6 +173,9 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0)
     add_device_arg(p)
     args = p.parse_args(argv)
+    missing = [f for f in ("train.parquet", "test.parquet") if not (Path(args.root) / f).is_file()]
+    if missing:
+        raise SystemExit(f"no {' and '.join(missing)} in {args.root}: set ELASTICC_DATA_ROOT or give --root (the folder of the cleaned ELAsTiCC tables)")
     t0 = time.time()
     dev = get_device(args)
     enc, meta = load_encoder(args.ckpt, dev)
