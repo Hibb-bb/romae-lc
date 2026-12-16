@@ -78,7 +78,7 @@ def add_data_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument(
         "--norm",
         default="standard",
-        choices=("standard", "asinh"),
+        choices=("standard", "asinh", "center"),
         help="how every band of a star is scaled. standard: (y - median) / scatter, so every star has scatter 1 and "
         "its amplitude is gone. asinh: asinh((y - median) / --norm-soft): the median goes, the amplitude stays",
     )
@@ -181,7 +181,9 @@ def norm_kwargs(args) -> dict:
         return {}
     if kind == "asinh":
         return dict(scale="asinh", soft=float(get("norm_soft", None) or 0.05))
-    raise ValueError(f"--norm must be standard or asinh, got {kind!r}")
+    if kind == "center":  # median only: (y - median) / --norm-soft, nothing squeezed
+        return dict(scale="center", soft=float(get("norm_soft", None) or 0.05))
+    raise ValueError(f"--norm must be standard, asinh or center, got {kind!r}")
 
 
 def load_data(args, splits: Sequence[str] = ("train", "validation")) -> Data:

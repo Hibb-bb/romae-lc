@@ -524,6 +524,10 @@ def normalize(record: Record, mode: str = "band", eps: float = 1e-6, ref_days: f
     leaks into the statistics, so a forecast of a later window is scored
     in units fixed before it. Without ``ref_days`` the whole group sets them.
 
+    ``scale="center"``: only the median is removed, nothing is squeezed: ``(y - median) / soft``, with ``soft``
+    a fixed unit for every star (the limit of ``asinh`` for a very large turning point, in a unit that keeps
+    the values near 1). ``err`` is divided by ``soft``.
+
     Args:
         record: Input record (not modified).
         mode: ``"band"`` standardises each band separately, ``"object"``
@@ -538,9 +542,9 @@ def normalize(record: Record, mode: str = "band", eps: float = 1e-6, ref_days: f
     """
     if mode not in ("band", "object"):
         raise ValueError(f"mode must be 'band' or 'object', got {mode!r}")
-    if scale not in ("mad", "asinh"):
-        raise ValueError(f"scale must be 'mad' or 'asinh', got {scale!r}")
-    if scale == "asinh" and not soft > 0:
+    if scale not in ("mad", "asinh", "center"):
+        raise ValueError(f"scale must be 'mad', 'asinh' or 'center', got {scale!r}")
+    if scale in ("asinh", "center") and not soft > 0:
         raise ValueError(f"soft must be positive, got {soft!r}")
     y, err = record.y.astype(np.float32), record.err.astype(np.float32)
     t = np.asarray(record.t, dtype=np.float64)
@@ -563,6 +567,10 @@ def normalize(record: Record, mode: str = "band", eps: float = 1e-6, ref_days: f
             x = (yg - med) / soft
             y[g] = np.arcsinh(x)
             err[g] = err[g] / (soft * np.sqrt(1.0 + x * x))
+            continue
+        if scale == "center":
+            y[g] = (yg - med) / soft
+            err[g] = err[g] / soft
             continue
         width = 1.4826 * float(np.median(np.abs(yr - med)))
         if width <= eps:
