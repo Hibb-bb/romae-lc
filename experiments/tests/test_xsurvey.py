@@ -409,3 +409,37 @@ def test_side_probe_and_centring():
     assert rp.side_probe(a, a + 3.0) > 0.95                                               # a constant shift: told apart at once
     row = rp.pair_row(a, a + 3.0)
     assert row["centred"]["top1"] == 1.0 and row["n"] == 200                              # and centring takes it off
+
+
+def test_joined_data_gives_the_records_of_the_merged_set(roots, tmp_path):
+    """``--data A+B+C``: three sets with one survey each, joined star by star, give the records of the set
+    that holds all three; with --surveys only those bands; a single path is read as before."""
+    import datasets
+
+    from experiments.data import data_sources, load_data
+
+    whole = datasets.load_from_disk(roots[0])
+    paths = []
+    for survey in ("ZTF", "ATLAS", "ASASSN"):
+        def only(row, survey=survey):
+            for b, v in row["lightcurve"].items():
+                if b.rsplit("_", 1)[1] != survey:
+                    row["lightcurve"][b] = {k: ([] if isinstance(x, list) else 0) for k, x in v.items()}
+            return row
+
+        whole.map(only).save_to_disk(str(tmp_path / survey))
+        paths.append(str(tmp_path / survey))
+    joined = "+".join(paths)
+    assert data_sources(roots[0]) == [roots[0]] and data_sources(joined) == paths
+    for kw in ({}, dict(surveys=["ZTF", "ASASSN"]), dict(norm="asinh", norm_soft=0.05)):
+        a = load_data(data_ns(roots[0], **kw), splits=("train", "validation", "test"))
+        b = load_data(data_ns(joined, **kw), splits=("train", "validation", "test"))
+        assert a.classes == b.classes
+        for split in ("train", "validation", "test"):
+            x = {r.meta["id"]: r for r in a[split]}
+            y = {r.meta["id"]: r for r in b[split]}
+            assert x.keys() == y.keys() and len(x) > 0
+            for i, r in x.items():
+                q = y[i]
+                assert np.array_equal(r.band, q.band) and np.array_equal(r.t, q.t) and np.array_equal(r.y, q.y) and np.array_equal(r.err, q.err)
+                assert (r.label, r.period, r.meta["t0"]) == (q.label, q.period, q.meta["t0"])

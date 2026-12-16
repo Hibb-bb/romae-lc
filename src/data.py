@@ -348,6 +348,7 @@ def load_pc(
     min_points: int = 1,
     clean_only: bool = True,
     surveys: Sequence[str] | None = None,
+    keep_mjd: bool = False,
 ) -> list[Record]:
     """Load one PC_matches sub-dataset (``/projects/bfrf/data/PC_matches/<name>``).
 
@@ -387,6 +388,9 @@ def load_pc(
             so the band table of a model does not change. A star with no
             points left is dropped. Do not pass a shorter ``bands`` list to
             pick a survey: that would number the bands again from 0.
+        keep_mjd: Also keep the exact times: ``meta["mjd"]``, float64 MJD in the
+            order of the record's points (for joining a star's records from
+            several sets on one time axis).
 
     Returns:
         Records with ``label = classes.index(row[label_field])``, ``period``
@@ -480,6 +484,8 @@ def load_pc(
             source=str(source),
             surveys=surveys,
         )
+        if keep_mjd:
+            meta["mjd"] = t[order]
         records.append(
             Record(
                 (t - t0).astype(np.float32)[order],

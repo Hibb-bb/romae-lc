@@ -49,7 +49,8 @@ def add_data_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument(
         "--data",
         default=DATA_ROOT,
-        help="PC_matches sub-dataset directory, or 'sim' for the toy simulator",
+        help="PC_matches sub-dataset directory, or 'sim' for the toy simulator. Several directories joined with '+' "
+        "(A+B+C): the sets are joined star by star (gaia_dr3_source_id), so one record holds the points of every set",
     )
     g.add_argument(
         "--classes",
@@ -86,16 +87,59 @@ def add_data_args(parser: argparse.ArgumentParser) -> None:
     g.add_argument("--seed", type=int, default=0)
 
 
+def data_sources(data: str) -> list[str]:
+    """The directories of a ``--data`` value: one, or several joined with ``+``."""
+    return [d for d in str(data).split("+") if d]
+
+
 def class_vocabulary(root: str, field: str = LABEL_FIELD) -> tuple[str, ...]:
-    """Sorted ``class_str`` values over every split: one vocabulary shared by
-    train, validation and test."""
+    """Sorted ``class_str`` values over every split (and every set of a joined ``--data``): one vocabulary
+    shared by train, validation and test."""
     import datasets
 
-    dd = datasets.load_from_disk(root)
     vocab: set[str] = set()
-    for split in dd:
-        vocab |= set(dd[split][field])
+    for src in data_sources(root):
+        dd = datasets.load_from_disk(src)
+        for split in dd:
+            vocab |= set(dd[split][field])
     return tuple(sorted(vocab))
+
+
+def load_pc_joined(sources: Sequence[str], split: str, classes, max_rows=None, min_points: int = 1, surveys=None) -> list[Record]:
+    """The records of several PC_matches sets joined star by star (``gaia_dr3_source_id``): one record per star
+    with the points of every set on one time axis, as in a ``...-union`` set. Every star of any set is kept.
+    The label and the period of a star come from the first set that has it. A set with none of the bands of
+    ``surveys`` is left out. Stars are in the order in which they first appear; ``max_rows`` keeps the first
+    stars of the joined list. A point without a usable error gets the median error of its own set's points of
+    that star (in a ``...-union`` set: of all its points)."""
+    parts: dict = {}
+    for src in sources:
+        try:
+            recs = load_pc(src, split, label_field=LABEL_FIELD, classes=classes, min_points=1, surveys=surveys, keep_mjd=True)
+        except ValueError as e:
+            if surveys is not None and "none of" in str(e):
+                continue
+            raise
+        for r in recs:
+            if r.meta["id"] is None:
+                raise ValueError(f"{src}: no gaia_dr3_source_id column, the sets cannot be joined")
+            parts.setdefault(r.meta["id"], []).append(r)
+    if not parts:
+        raise ValueError(f"no records in {list(sources)} (surveys {surveys})")
+    out = []
+    for group in list(parts.values())[:max_rows]:
+        first = group[0]
+        mjd = np.concatenate([r.meta["mjd"] for r in group])
+        if mjd.size < min_points:
+            continue
+        band = np.concatenate([r.band for r in group])
+        order = np.lexsort((mjd, band))  # by band, then time
+        t0 = float(mjd.min())
+        meta = {k: v for k, v in first.meta.items() if k != "mjd"}
+        meta.update(t0=t0, source="+".join(sources))
+        out.append(Record((mjd - t0).astype(np.float32)[order], np.concatenate([r.y for r in group])[order],
+                          np.concatenate([r.err for r in group])[order], band[order], first.label, first.period, meta))  # fmt: skip
+    return out
 
 
 def superclass(record: Record) -> str:
@@ -165,16 +209,20 @@ def load_data(args, splits: Sequence[str] = ("train", "validation")) -> Data:
     if keep and not keep <= set(classes):
         raise ValueError(f"unknown classes {sorted(keep - set(classes))}")
     out = {}
+    sources = data_sources(args.data)
     for split in splits:
-        recs = load_pc(
-            args.data,
-            split,
-            label_field=LABEL_FIELD,
-            classes=classes,
-            max_rows=args.max_rows,
-            min_points=args.min_points,
-            surveys=surveys,
-        )
+        if len(sources) > 1:
+            recs = load_pc_joined(sources, split, classes, args.max_rows, args.min_points, surveys)
+        else:
+            recs = load_pc(
+                args.data,
+                split,
+                label_field=LABEL_FIELD,
+                classes=classes,
+                max_rows=args.max_rows,
+                min_points=args.min_points,
+                surveys=surveys,
+            )
         if keep:
             recs = [r for r in recs if classes[r.label] in keep]
         out[split] = [normalize(r, ref_days=getattr(args, "norm_days", None), **norm_kwargs(args)) for r in recs]
