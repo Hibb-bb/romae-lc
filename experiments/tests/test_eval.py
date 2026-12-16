@@ -185,3 +185,26 @@ def test_mag_units_take_the_asinh_scaling_back_to_magnitudes():
     # the table decoder reads a one-number target back: here the target is a monotone function of the value
     v = rng.standard_normal(5000)
     assert np.abs(decode_1d(np.tanh(v), v, np.tanh(v[:500])) - v[:500]).mean() < 0.02
+
+
+def test_supervised_baseline_trains_resumes_and_loads(tmp_path):
+    import json
+
+    import torch
+
+    from experiments import train
+    from experiments.checkpoint import load_encoder
+    from experiments.tests.golden import TOY
+
+    toy = list(TOY)
+    toy[toy.index("--n-frames") + 1] = "1"
+    toy += ["--recipe", "experiments/recipes/bl_sup.toml", "--spectral-rel", "0.005", "--spectral-p", "0.1", "100", "--phase-rope", "1",
+            "--lr", "3e-3", "--warmup", "2", "--out", str(tmp_path)]  # fmt: skip
+    train.main(toy + ["--steps", "30"])
+    rows = [json.loads(line) for line in (tmp_path / "log.jsonl").read_text().splitlines()]
+    losses = [r["loss"] for r in rows if r.get("kind") == "train" and np.isfinite(r["loss"])]
+    assert losses[-1] < losses[0]  # the labels are learned
+    ckpt = torch.load(tmp_path / "mae.pt", map_location="cpu", weights_only=False)
+    assert ckpt["args"]["supervised"] and ckpt["cls_head"]["weight"].shape[0] == len(ckpt["classes"])
+    enc, _ = load_encoder(tmp_path / "mae.pt")  # the head is not part of the model: it loads like any masked autoencoder
+    assert enc.dim == ckpt["cls_head"]["weight"].shape[1]

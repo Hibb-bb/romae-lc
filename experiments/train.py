@@ -51,6 +51,7 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.optim.lr_scheduler import LambdaLR
 
 from src import RoMAEForPreTraining
@@ -125,7 +126,7 @@ VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_th
 TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, pred_norm="none", pred_cond="none",
                               freeze_encoder=False, pred_fresh=False, target_eps=1e-8)
 #: The same for how the training stars are drawn: a checkpoint from before these flags resumes with them off.
-DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None, class_balance=0.0)
+DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None, class_balance=0.0, supervised=False)
 
 
 def check_resumable(ckpt: dict) -> None:
@@ -297,6 +298,9 @@ def add_train_args(parser) -> None:
         "--time-budget", type=float, default=0.0, help="stop and checkpoint after s"
     )
     g.add_argument("--probe-train", type=int, default=4000, help="probe fit records")
+    g.add_argument("--supervised", action="store_true", help="the supervised baseline: the encoder is trained with the class labels. "
+                   "A linear head on the window's state (the same state every evaluation reads) and a cross-entropy loss on the whole "
+                   "window; nothing is hidden and nothing is rebuilt. Not with --jepa. The head is saved in the checkpoint as cls_head")
     g.add_argument("--probe-val", type=int, default=2000)
     g.add_argument("--val-objects", type=int, default=1000, help="for the val loss")
     g.add_argument("--shuffle-objects", type=int, default=512)
@@ -340,6 +344,8 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
         parser.error("--target-norm needs --target-tied or --target-alone")
     if args.class_balance > 1 and args.period_balance > 1:
         parser.error("--class-balance and --period-balance cannot both be on")
+    if args.supervised and (args.jepa or args.spectral_aux > 0 or args.extra_data):
+        parser.error("--supervised: not with --jepa, --spectral-aux or --extra-data (the class labels are its only target)")
     if args.sig_group != "batch" and not (args.jepa and args.jepa_no_ema):
         parser.error("--sig-group window needs --jepa --jepa-no-ema")
     if args.pred_norm != "none" and not args.target_tied:
@@ -565,6 +571,8 @@ class Run:
     skipped: int = 0  # non-finite steps skipped over the whole run
     skipped_streak: int = 0  # consecutive ones right now (a real divergence, not one bad draw)
     aux_stats: dict = field(default_factory=lambda: {"spectral": []})  # per-step extra terms since the last evaluation
+    cls_head: torch.nn.Module | None = None  # --supervised: the class head on the window's state
+    train_labels: torch.Tensor | None = None  # --supervised: the class of every train record
 
     @property
     def aux(self) -> bool:
@@ -633,19 +641,32 @@ def views_loss(run: Run, frames, periods_rows=None) -> torch.Tensor:
     return loss_t
 
 
+def supervised_loss(run: Run, frames, labels) -> torch.Tensor:
+    """--supervised: cross entropy of the class head on the state of every whole window (the pooled state the
+    evaluations read). ``labels``: the class of every row of the batch; a negative one is left out."""
+    values, positions, pad = fuse_frames(frames)
+    logits = run.cls_head(run.encoder.backbone(values, positions, pad).float())
+    labels = labels.repeat(len(frames)).to(logits.device)
+    known = labels >= 0
+    run.aux_stats.setdefault("supervised_acc", []).append(float((logits.argmax(1) == labels)[known].float().mean()))
+    return F.cross_entropy(logits[known], labels[known])
+
+
 def train_step(run: Run, batch) -> torch.Tensor:
     """One optimizer step on one batch. Returns the loss."""
     args, model = run.args, run.model
     frames = [f.to(run.dev) for f in batch["frames"]]
     periods_rows = run.train_periods[batch["index"]].repeat(len(frames)) if run.aux else None
     with run.amp:
-        if args.jepa_no_ema:
+        if args.supervised:
+            loss_t = supervised_loss(run, frames, run.train_labels[batch["index"]])
+        elif args.jepa_no_ema:
             loss_t = views_loss(run, frames, periods_rows)
         else:
             loss_t = window_loss(run, frames, periods_rows=periods_rows)
     run.opt.zero_grad(set_to_none=True)
     loss_t.backward()
-    gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
+    gnorm = torch.nn.utils.clip_grad_norm_(list(model.parameters()) + (list(run.cls_head.parameters()) if run.cls_head is not None else []), args.clip)
     if math.isfinite(float(gnorm)):  # a non-finite one is printed and counted below, not averaged in
         run.aux_stats.setdefault("grad_norm", []).append(float(gnorm))
     # clip_grad_norm_ does not stop a non-finite gradient: its norm is then non-finite too and the
@@ -889,6 +910,8 @@ def save(run: Run, path: Path, with_opt: bool = True) -> None:
     state = state_fn(run.model, run.spec, run.cfg, run.ladder, run.data.classes, run.args, run.step, run.last_metrics)
     state.update(epoch=run.epoch, elapsed=run.elapsed, wandb_id=run.tracker.id, aux={})  # aux: always empty now; the key stays for old readers
     state.update(recipe=run.recipe)
+    if run.cls_head is not None:
+        state.update(cls_head=run.cls_head.state_dict())
     if with_opt:
         state.update(opt=run.opt.state_dict(), sched=run.sched.state_dict())
     save_atomic(state, path)
@@ -956,7 +979,15 @@ def main(argv=None):
         f"params: encoder {sizes['params_encoder'] / 1e6:.2f}M, "
         f"total {sizes['params_total'] / 1e6:.2f}M"
     )
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, weight_decay=args.wd)
+    cls_head = None
+    if args.supervised:  # the class head is not part of the model: a checkpoint loads like any masked autoencoder
+        if isinstance(model, TokenJEPA):
+            fail("--supervised: not with a JEPA checkpoint")
+        cls_head = torch.nn.Linear(model.embed_dim, len(data.classes)).to(dev)
+        if ckpt is not None:
+            cls_head.load_state_dict(ckpt["cls_head"])
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad] + (list(cls_head.parameters()) if cls_head is not None else []),
+                            lr=args.lr, weight_decay=args.wd)  # fmt: skip
     sched = LambdaLR(opt, cosine_schedule(args.steps, args.warmup))
     if ckpt is not None:
         restore(ckpt, model, opt, sched)
@@ -984,6 +1015,8 @@ def main(argv=None):
         train_periods=torch.tensor([float(r.period or float("nan")) for r in list(train) + list(extra)], dtype=torch.float64),
         opt=opt, sched=sched, tracker=tracker, log=JsonlLog(out / "log.jsonl"),
         amp=torch.autocast(dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"),
+        cls_head=cls_head,
+        train_labels=torch.tensor([int(r.label) for r in train], dtype=torch.long) if args.supervised else None,
     )  # fmt: skip
     if ckpt is not None:
         run.step, run.epoch, run.elapsed = ckpt["step"], ckpt["epoch"], ckpt["elapsed"]

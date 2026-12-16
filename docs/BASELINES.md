@@ -59,7 +59,8 @@ The baselines (decided 2026-12-15):
 | Masked autoencoder (the original RoMAE) | Ready: recipe `bl_romae` (period layer on, no period loss). Recipe `bl_mae` is the same with the period loss. Check with the 60-step job before a long run |
 | Contrastive (InfoNCE) | To build |
 | DINOv2 style | To build. Teacher and student as its authors built it (the EMA is part of that method) |
-| Hand-made features, random weights, the same encoder trained with labels | Reference rows |
+| Supervised: the same encoder trained with the class labels | Ready: recipe `bl_sup` (`--supervised`: a linear head on the window's state, cross-entropy loss, nothing hidden; the head is saved as `cls_head`). A reference row for classification only |
+| Hand-made features, random weights | Reference rows |
 
 Three kinds of pairs for the contrastive loss and DINOv2; the kind is the one setting to tune:
 
