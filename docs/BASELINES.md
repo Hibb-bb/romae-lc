@@ -36,7 +36,12 @@ run prints `target std 1.000` in every line and a `pred r2` that rises above 0 w
 
 ## The rule for a baseline
 
-Same encoder, same data, same input, same number of steps, same evaluation. Only the training loss changes.
+Same encoder size, same data, same input, same number of steps, same evaluation. Only the training loss changes.
+
+The period layer stays in every baseline: it is part of the architecture. Its loss against the catalogue
+period is ours, so a baseline does not get it (decided 2026-12-16): `spectral_aux = 0.0`. One baseline, the
+masked autoencoder, is also run with that loss (`bl_mae`), to show what it adds to period regression on a
+method that is not ours.
 
 - The encoder and the tokens: `experiments/backbone.py`, `experiments/windows.py`, built in
   `experiments/train.py`. Keep `size`, the period layer, the window and the scaling as in the table.
@@ -51,7 +56,7 @@ The baselines (decided 2026-12-15):
 
 | Baseline | Notes |
 |---|---|
-| Masked autoencoder | In the code: training without `jepa` rebuilds the hidden brightness. Check with the 60-step job before a long run |
+| Masked autoencoder (the original RoMAE) | Ready: recipe `bl_romae` (period layer on, no period loss). Recipe `bl_mae` is the same with the period loss. Check with the 60-step job before a long run |
 | Contrastive (InfoNCE) | To build |
 | DINOv2 style | To build. Teacher and student as its authors built it (the EMA is part of that method) |
 | Hand-made features, random weights, the same encoder trained with labels | Reference rows |

@@ -56,7 +56,7 @@ import numpy as np
 import torch
 
 from experiments.checkpoint import load_encoder
-from experiments.data import data_args_from, load_data
+from experiments.data import data_args_from, load_data, norm_kwargs
 from experiments.eval.common_eval import ZTFXPC, eval_device, fourier_forecast, run_name, spectral_layers, window_dataset, window_loader, write_json, zstats
 from experiments.windows import sigma_of
 from experiments.eval.encode import subset_points
@@ -272,24 +272,60 @@ def explained(z: np.ndarray, z_base: np.ndarray) -> dict:
     return dict(explained=(cb - c) / (cb - 1.0) if cb > 1.0 else float("nan"), chi2=c, chi2_base=cb)
 
 
-def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None):
-    """Fit the latent decoder on the tokens of the ``star_train`` stars and score every row on the others."""
+def mag_units(v, sig_v, soft):
+    """Values and errors of the asinh scaling (:func:`src.data.normalize`: ``v = asinh((y - median) / soft)``,
+    ``sig_v = err / (soft * sqrt(1 + ((y - median) / soft) ** 2))``) back in magnitudes: ``(y - median, err)``."""
+    v = np.asarray(v, dtype=np.float64)
+    return soft * np.sinh(v), np.asarray(sig_v, dtype=np.float64) * soft * np.cosh(v)
+
+
+def decode_1d(x_fit, y_fit, x_new, bins=1000):
+    """A decoder for a target that is one number wide: the median of ``y`` in ``bins`` equal-count bins of the
+    target, read by linear interpolation. No network to fit: it cannot be the limit of a ceiling."""
+    order = np.argsort(x_fit)
+    parts = np.array_split(order, min(bins, max(len(order) // 20, 1)))
+    bx = np.array([np.median(x_fit[q]) for q in parts])
+    by = np.array([np.median(y_fit[q]) for q in parts])
+    bx, first = np.unique(bx, return_index=True)
+    return np.interp(x_new, bx, by[first])
+
+
+def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None, unit="model", soft=None, decoder_1d=False):
+    """Fit the latent decoder on the tokens of the ``star_train`` stars and score every row on the others.
+
+    ``unit="mag"`` with ``soft`` (a run with the asinh scaling): every row is scored in magnitudes with the real
+    errors. The decoder is still fitted in the model's unit and its output is taken back to magnitudes; the
+    window mean and the Fourier fits are made on the magnitudes. Without it the unit is the model's own: for
+    the asinh scaling the window mean, the fits and every large miss then differ from those of a run with the
+    standard scaling (for that scaling the two units give the same z, so ``unit`` changes nothing there).
+    ``decoder_1d``: for a target one number wide, two more rows with :func:`decode_1d` as the decoder."""
     from sklearn.neural_network import MLPRegressor
     from sklearn.preprocessing import StandardScaler
     K = mode.harmonics
     star, win, t, dt, m, sig = (Hn[k] for k in ("star", "win", "t", "dt", "m", "sig"))
+    m_model = m  # the decoder is fitted on the values the model was given
+    in_mag = unit == "mag" and soft is not None
+    back = (lambda v: soft * np.sinh(np.asarray(v, dtype=np.float64))) if in_mag else (lambda v: v)
+    if in_mag:
+        m, sig = mag_units(m, sig, soft)
+        vis = [mag_units(mw, sw, soft) for mw, sw in zip(W["m"], W["sig"])]
+        W = dict(W, m=[a for a, _ in vis], sig=[b for _, b in vis])
     tr = star_train[star]
     te = ~tr
     print(f"[{label}] {int(te.sum())} {'hidden in-window' if mode.gap else 'forecast'} tokens on {len(np.unique(star[te]))} test stars ({int(tr.sum())} for the decoder), "
           f"{'distance to nearest visible' if mode.gap else 'gap'} median {np.median(dt[te]):.2f} d", flush=True)
     sub = rng.permutation(np.flatnonzero(tr))[:60000]
     sc = StandardScaler().fit(Hn["target"][sub])
-    mlp = MLPRegressor(hidden_layer_sizes=(256, 256), max_iter=80, early_stopping=True, random_state=0).fit(sc.transform(Hn["target"][sub]), m[sub])
+    mlp = MLPRegressor(hidden_layer_sizes=(256, 256), max_iter=80, early_stopping=True, random_state=0).fit(sc.transform(Hn["target"][sub]), m_model[sub])
     idx = np.flatnonzero(te)
-    rows = {"recon head": Hn["recon"][idx]} if np.isfinite(Hn["recon"][idx]).any() else {}
-    rows.update({"predicted latent [mlp]": mlp.predict(sc.transform(Hn["pred"][idx])),
-            "target latent [mlp] (ceiling)": mlp.predict(sc.transform(Hn["target"][idx])),
+    rows = {"recon head": back(Hn["recon"][idx])} if np.isfinite(Hn["recon"][idx]).any() else {}
+    rows.update({"predicted latent [mlp]": back(mlp.predict(sc.transform(Hn["pred"][idx]))),
+            "target latent [mlp] (ceiling)": back(mlp.predict(sc.transform(Hn["target"][idx]))),
             "window mean": np.array([W["m"][w].mean() for w in win[idx]])})
+    if decoder_1d and Hn["target"].shape[1] == 1:
+        fit = np.flatnonzero(tr)
+        rows["predicted latent [1-d]"] = back(decode_1d(Hn["target"][fit, 0], m_model[fit], Hn["pred"][idx, 0]))
+        rows["target latent [1-d] (ceiling)"] = back(decode_1d(Hn["target"][fit, 0], m_model[fit], Hn["target"][idx, 0]))
     four, four_c = np.empty(len(idx)), np.empty(len(idx))
     near, noise = np.empty(len(idx)), np.empty(len(idx))  # band mode: the raw visible point nearest in time; the visible noise
     wi = win[idx]
@@ -310,7 +346,7 @@ def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None):
     if mode.bands:  # what the visible survey measured itself, taken as the answer: the raw point nearest in time
         rows["nearest visible point (raw)"] = near
     yj, sj, dtj = m[idx], sig[idx], dt[idx]
-    out = {}
+    out = {"unit": "magnitudes" if in_mag else "the model's own"}
     zb = (rows["window mean"] - yj) / sj
     mae_b = float(np.mean(np.abs(rows["window mean"] - yj)))
     for name, yhat in rows.items():
@@ -407,7 +443,8 @@ def pick_stars(data, split, fit_split, n_stars, n_fit, rng):
     return recs, np.r_[np.ones(len(fit), bool), np.zeros(len(recs) - len(fit), bool)]
 
 
-def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000, n_stars=600, stride=0.25, seed=0, save_npz=None, dev=None, window=None):
+def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000, n_stars=600, stride=0.25, seed=0, save_npz=None, dev=None, window=None,
+        unit="model", decoder_1d=False):
     """One checkpoint, one mode. Returns ``(label, scores)``, or None when the checkpoint is not a JEPA.
     ``window``: a window length in days in place of the checkpoint's (for a run trained on several lengths)."""
     dev = dev or eval_device()
@@ -433,7 +470,8 @@ def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000,
     t0 = time.time()
     Hn, W = collect(model, ds, spec, cfg.window, recs, mode, dev)
     label = run_name(ckpt) + mode.suffix + (f"_w{int(window)}" if window else "")
-    res = score(Hn, W, recs, star_train, label, rng, mode, save_npz)
+    nk = norm_kwargs(dargs)
+    res = score(Hn, W, recs, star_train, label, rng, mode, save_npz, unit=unit, soft=nk.get("soft") if nk.get("scale") == "asinh" else None, decoder_1d=decoder_1d)
     res["seconds"] = round(time.time() - t0)
     return label, res
 
@@ -460,6 +498,10 @@ def main(argv=None):
                     "the rest of them stays visible (same band hidden and visible: the same-band reference)")
     ap.add_argument("--window", type=float, nargs="+", default=[0.0], help="window lengths in days, one result each (0 = the checkpoint's)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--unit", choices=("model", "mag"), default="model", help="mag: a run with the asinh scaling is scored in magnitudes "
+                    "with the real errors, so it compares with a run with the standard scaling (for that scaling nothing changes)")
+    ap.add_argument("--decoder-1d", action="store_true", help="for a target one number wide: two more rows with a decoder "
+                    "that is a table of the target (no network), for the predicted latent and for the ceiling")
     ap.add_argument("--out", default=None)
     ap.add_argument("--save-npz", default=None)
     a = ap.parse_args(argv)
@@ -468,7 +510,7 @@ def main(argv=None):
     results = {}
     for ck in a.ckpts:
         for w in a.window:
-            r = run(ck, mode, a.data, a.split, a.fit_split, a.n_fit, a.n_stars, a.stride, a.seed, a.save_npz, window=w or None)
+            r = run(ck, mode, a.data, a.split, a.fit_split, a.n_fit, a.n_stars, a.stride, a.seed, a.save_npz, window=w or None, unit=a.unit, decoder_1d=a.decoder_1d)
             if r is not None:
                 results[r[0]] = r[1]
     if a.out:

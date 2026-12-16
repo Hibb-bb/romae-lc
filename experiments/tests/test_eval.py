@@ -168,3 +168,20 @@ def test_explained_share_is_0_for_the_window_mean_and_1_at_the_noise_limit():
     assert 0.2 < half < 0.9
     # ten times larger stated errors and ten times larger misses: the same share
     assert abs(explained((truth * 10 - (truth * 10 + 10 * sig * rng.normal(size=n))) / (10 * sig), (0 - (truth * 10 + 10 * sig * rng.normal(size=n))) / (10 * sig))["explained"] - 1.0) < 0.02
+
+
+def test_mag_units_take_the_asinh_scaling_back_to_magnitudes():
+    from experiments.eval.card_forecast import decode_1d, mag_units
+    from src.data import Record, normalize
+
+    rng = np.random.default_rng(0)
+    n = 200
+    y = (15.0 + 1.5 * np.sin(np.linspace(0, 20, n)) + 0.02 * rng.standard_normal(n)).astype(np.float32)
+    err = (0.02 + 0.05 * rng.random(n)).astype(np.float32)
+    rec = Record(t=np.linspace(0, 300, n), y=y, err=err, band=np.zeros(n, dtype=np.int64), label=0, period=1.0)
+    out = normalize(rec, scale="asinh", soft=0.05)
+    mag, sig = mag_units(out.y, out.err, 0.05)
+    assert np.allclose(mag, y - np.median(y), atol=2e-4) and np.allclose(sig, err, rtol=2e-3)
+    # the table decoder reads a one-number target back: here the target is a monotone function of the value
+    v = rng.standard_normal(5000)
+    assert np.abs(decode_1d(np.tanh(v), v, np.tanh(v[:500])) - v[:500]).mean() < 0.02
