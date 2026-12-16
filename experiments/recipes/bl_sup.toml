@@ -1,0 +1,11 @@
+# bl_sup: the supervised baseline. The architecture of enc_ln4pat (the main recipe of the paper), period layer
+# included, trained from the start with the class labels: a linear head on the window's state and a
+# cross-entropy loss. Nothing is hidden, nothing is rebuilt, no loss against the catalogue period.
+# The same data, input scaling, batch and steps. It is a reference row for classification: it has used every
+# label of the training split, which our model never sees.
+# The one setting to tune (three values, on validation stars): class_balance (0, 3, 10), the cap on how much
+# more often a rare class is drawn.
+extends = "bl_romae.toml"
+
+[train]
+supervised = true

@@ -1,0 +1,10 @@
+# bl_romae: the masked autoencoder of RoMAE as a baseline: the decoder rebuilds the brightness of the hidden
+# points. No JEPA, no views, no SIGReg, and no loss against the catalogue period: that loss is ours, not
+# theirs (docs/BASELINES.md). The architecture is the one of enc_ln4pat (the main recipe of the paper),
+# period layer included, with the same data, input scaling, batch and steps.
+# bl_mae is the same run with the period loss on: the pair shows what that loss adds.
+# The one setting to tune (three values, on validation stars): mask_ratio (0.5, 0.75, 0.85).
+extends = "bl_mae.toml"
+
+[model]
+spectral_aux = 0.0      # the only difference from bl_mae

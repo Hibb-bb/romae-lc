@@ -150,6 +150,21 @@ model does little of the work there).
 ### Outline (revised 2026-12-14 after a look at AION-1, the light-curve JEPA paper and StarEmbed)
 
 1. Introduction: the science problem first, then the ML gap. Contributions.
+   Confirmed by the user on 2026-12-15: an AI-for-science paper, astronomers review at ML conferences, and
+   the astronomer co-authors write the parts that need their knowledge. Paragraph 1 does not say "each
+   survey has its own models": the user's point is that no model does this job at all. Say exactly what is
+   missing (a model of the star that works across surveys and can say what a survey would measure), and
+   name the earlier light-curve models in the related work, so a reviewer cannot answer "Astromer exists".
+   (AION-1 itself opens with machine learning and calls astronomy a test bed; checked 2026-12-15.)
+   The hook (user, 2026-12-15): the result of StarEmbed (arXiv 2510.06200, ICML 2026; the user is an
+   author). No time series foundation model beats hand-made features on the class of a variable star
+   (hand-made features with a random forest 0.804 macro F1 on 7 classes, Chronos 0.64 to 0.67), all fall
+   short on periodicity, the stated cause is uneven sampling, and its future work asks for architectures
+   and pretraining data built for irregular time series. Our paper answers that call. It is the turn
+   from the science problem to the ML gap (paragraph 3). StarEmbed itself opens with machine learning.
+   This makes the StarEmbed protocol a must: our number next to 0.804 (it was parked on 2026-12-15; the
+   overlap filter and the missing readouts are still to do). Also read FALCO (Zuo et al. 2025), a
+   variable-star foundation model named there.
 2. Setup (half a page, see above).
 3. Model: encoder, period layer, predictor with a measurement setting, target, loss.
 4. What the target may contain: the rule in words, the failed family as evidence.
@@ -204,11 +219,54 @@ Code: `encode.py`, `card_forecast.py` and `period_windows.py` take `--window`. S
 writes the states at the three lengths and runs the class, period, few-label and Gaia readouts on each,
 and the two header numbers.
 
+### Train and test surveys (decided by the user on 2026-12-15, after a proposal of a collaborator)
+
+| | two bands | one band |
+|---|---|---|
+| train | ZTF, ASAS-SN | CSS |
+| test, never seen in training | ATLAS | LINEAR |
+
+This replaces "train on ZTF, ATLAS and ASAS-SN, CSS held out". ELAsTiCC stays as a third unseen test.
+
+- Why (the collaborator, an astronomer who built the data sets): two bands give the colour, and how the
+  colour changes over the cycle is physics (pulsating stars change colour, eclipsing stars hardly do). So a
+  one-band survey is expected to score lower. With only one-band test surveys, "unseen survey" and "no
+  colour" cannot be told apart. And with only two-band training surveys, a one-band survey is new in two
+  ways at once. Here each side has one survey of each kind.
+- Reading: the drop on ATLAS is the cost of an unseen survey; the drop on LINEAR is that plus one band.
+- A control that needs no training: score a two-band survey with one band hidden (ZTF with g only, ATLAS
+  with o only), next to the two-band score. It gives the cost of the colour inside one survey.
+- To check before the paper calls ASAS-SN a two-band survey: it observed in V first and in g later. Count
+  the windows that hold both bands.
+- Our input centres each band by itself, so the mean colour is not in the input; the change of the colour
+  over the cycle is. One view in five has a band dropped in training, so one band is not new to the model.
+- Data: CSS and LINEAR are only in the old folder (`/projects/bfrf/data/PC_matches`: CSS 65,786 / 8,235 /
+  8,224 stars in train / validation / test, LINEAR 45,528 / 5,691 / 5,700). They must be built on the new
+  split, with the same rule: one star is on the same side in every survey (by Gaia id). The collaborator
+  builds them. Old-split and new-split numbers are not mixed.
+- The three-survey runs of 2026-12-15 (`enc_ln4pat`, `enc_ln4pact`, `enc_ln4patm` on ZTF, ATLAS, ASAS-SN)
+  confirm the recipe. They are not the models of the paper: ATLAS is in their training.
+
+The pretraining-survey ablation (decided by the user on 2026-12-15). Four runs,
+ZTF as the base and the two other surveys as two switches:
+
+| run | training surveys | what it adds |
+|---|---|---|
+| A | ZTF | the base, and the link to every earlier number |
+| B | ZTF + ASAS-SN | a shallow, noisy survey of bright stars |
+| C | ZTF + CSS | a one-band survey |
+| D | ZTF + ASAS-SN + CSS | the model of the paper |
+
+Each run is scored on ATLAS, LINEAR and ELAsTiCC, and inside ZTF. B against A and C against A show what
+each survey gives; D shows whether the two gains add up. The same number of steps for all four, so a gain
+is from the data and not from longer training. Not planned: runs without ZTF (ZTF is the only survey with
+the colour at the same time, and the deepest).
+
 ### Order of work after the freeze
 
 1. Cross-survey prediction with the models we have (decides the framing).
 2. Three seeds of the final recipe on ZTF; the union run without class balance.
-3. The survey test (1, 2, 3 surveys; unseen CSS) and the fair table.
+3. The survey test (runs A to D of the section above; unseen ATLAS and LINEAR) and the fair table.
 4. The cheap tasks: other band, nearest neighbours, surprise.
 5. The Cepheid check (result 1); then result 3 if time allows.
 6. Baselines from earlier models.
