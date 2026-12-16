@@ -79,8 +79,21 @@ On Delta AI, new split: `/projects/bfrf/data/PC_matches_v2/` (`ZTFxPC`, `ASASSNx
 three-survey sets). Old-split numbers (`/projects/bfrf/data/PC_matches`) are never mixed with new ones.
 
 The surveys of the paper (decided 2026-12-15): train on ZTF, ASAS-SN and CSS; test on ATLAS and LINEAR, never
-seen in training. CSS and LINEAR are not yet built on the new split. Until then a baseline can be developed
-on `ZTFxPC`.
+seen in training. All five on the new split (checked 2026-12-16: one split per star, the same split as our
+new-split ZTF set): `/work/hdd/bfrf/StarEmbed-shared/data/PC_matches/` on Delta AI, and on Quest.
+
+There is no merged set of the three training surveys. The loader joins them: give `--data` the folders
+joined with `+`, and every star becomes one record with the points of every set (checked against
+`ZTF-ATLAS-ASASSN-union`: the same records). With `R` the folder above:
+
+| Run | `--data` |
+|---|---|
+| A: ZTF | `R/ZTFxPC` |
+| B: ZTF + ASAS-SN | `R/ZTFxPC+R/ASASSNxPC` |
+| C: ZTF + CSS | `R/ZTFxPC+R/CSSxPC` |
+| D: all three (the main model, and the data of every baseline) | `R/ZTFxPC+R/ASASSNxPC+R/CSSxPC` |
+
+Do not train on a set with ATLAS inside (`ZTF-ATLAS-ASASSN-union`, `-min2`, `-isect`): ATLAS is a test survey.
 
 StarEmbed (the public benchmark, 7 classes): `python -m experiments.make_starembed` writes it in our layout.
 A model scored on it must be trained on its own training split: 79 % of its test stars are in our ZTF

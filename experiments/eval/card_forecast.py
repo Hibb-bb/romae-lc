@@ -290,7 +290,7 @@ def decode_1d(x_fit, y_fit, x_new, bins=1000):
     return np.interp(x_new, bx, by[first])
 
 
-def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None, unit="model", soft=None, decoder_1d=False):
+def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None, unit="model", soft=None, decoder_1d=False, decoder_err=False):
     """Fit the latent decoder on the tokens of the ``star_train`` stars and score every row on the others.
 
     ``unit="mag"`` with ``soft`` (a run with the asinh scaling): every row is scored in magnitudes with the real
@@ -298,12 +298,17 @@ def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None, unit="model"
     window mean and the Fourier fits are made on the magnitudes. Without it the unit is the model's own: for
     the asinh scaling the window mean, the fits and every large miss then differ from those of a run with the
     standard scaling (for that scaling the two units give the same z, so ``unit`` changes nothing there).
-    ``decoder_1d``: for a target one number wide, two more rows with :func:`decode_1d` as the decoder."""
+    ``decoder_1d``: for a target one number wide, two more rows with :func:`decode_1d` as the decoder.
+    ``decoder_err``: two more rows whose decoder is also given the error bar of the hidden point (its log, in
+    the model's unit). The target is made from the point's value and its error; when it mixes the two, the
+    value can only be read back by a decoder that knows the error. The error bar of a point is known without
+    its value (the instrument and the star's mean brightness set it)."""
     from sklearn.neural_network import MLPRegressor
     from sklearn.preprocessing import StandardScaler
     K = mode.harmonics
     star, win, t, dt, m, sig = (Hn[k] for k in ("star", "win", "t", "dt", "m", "sig"))
     m_model = m  # the decoder is fitted on the values the model was given
+    log_sig = np.log(np.clip(np.asarray(sig, dtype=np.float64), 1e-6, None))[:, None]  # in the model's unit
     in_mag = unit == "mag" and soft is not None
     back = (lambda v: soft * np.sinh(np.asarray(v, dtype=np.float64))) if in_mag else (lambda v: v)
     if in_mag:
@@ -322,6 +327,14 @@ def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None, unit="model"
     rows.update({"predicted latent [mlp]": back(mlp.predict(sc.transform(Hn["pred"][idx]))),
             "target latent [mlp] (ceiling)": back(mlp.predict(sc.transform(Hn["target"][idx]))),
             "window mean": np.array([W["m"][w].mean() for w in win[idx]])})
+    if decoder_err:
+        sc_e = StandardScaler().fit(np.c_[Hn["target"][sub], log_sig[sub]])
+        mlp_e = MLPRegressor(hidden_layer_sizes=(256, 256), max_iter=80, early_stopping=True, random_state=0).fit(
+            sc_e.transform(np.c_[Hn["target"][sub], log_sig[sub]]), m_model[sub])
+        rows["predicted latent [mlp + error bar]"] = back(mlp_e.predict(sc_e.transform(np.c_[Hn["pred"][idx], log_sig[idx]])))
+        rows["target latent [mlp + error bar] (ceiling)"] = back(mlp_e.predict(sc_e.transform(np.c_[Hn["target"][idx], log_sig[idx]])))
+        rows["error bar alone [mlp]"] = back(MLPRegressor(hidden_layer_sizes=(64, 64), max_iter=40, early_stopping=True, random_state=0)
+                                             .fit(log_sig[sub], m_model[sub]).predict(log_sig[idx]))
     if decoder_1d and Hn["target"].shape[1] == 1:
         fit = np.flatnonzero(tr)
         rows["predicted latent [1-d]"] = back(decode_1d(Hn["target"][fit, 0], m_model[fit], Hn["pred"][idx, 0]))
@@ -444,7 +457,7 @@ def pick_stars(data, split, fit_split, n_stars, n_fit, rng):
 
 
 def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000, n_stars=600, stride=0.25, seed=0, save_npz=None, dev=None, window=None,
-        unit="model", decoder_1d=False):
+        unit="model", decoder_1d=False, decoder_err=False):
     """One checkpoint, one mode. Returns ``(label, scores)``, or None when the checkpoint is not a JEPA.
     ``window``: a window length in days in place of the checkpoint's (for a run trained on several lengths)."""
     dev = dev or eval_device()
@@ -471,7 +484,7 @@ def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000,
     Hn, W = collect(model, ds, spec, cfg.window, recs, mode, dev)
     label = run_name(ckpt) + mode.suffix + (f"_w{int(window)}" if window else "")
     nk = norm_kwargs(dargs)
-    res = score(Hn, W, recs, star_train, label, rng, mode, save_npz, unit=unit, soft=nk.get("soft") if nk.get("scale") == "asinh" else None, decoder_1d=decoder_1d)
+    res = score(Hn, W, recs, star_train, label, rng, mode, save_npz, unit=unit, soft=nk.get("soft") if nk.get("scale") == "asinh" else None, decoder_1d=decoder_1d, decoder_err=decoder_err)
     res["seconds"] = round(time.time() - t0)
     return label, res
 
@@ -502,6 +515,8 @@ def main(argv=None):
                     "with the real errors, so it compares with a run with the standard scaling (for that scaling nothing changes)")
     ap.add_argument("--decoder-1d", action="store_true", help="for a target one number wide: two more rows with a decoder "
                     "that is a table of the target (no network), for the predicted latent and for the ceiling")
+    ap.add_argument("--decoder-err", action="store_true", help="three more rows: the decoder is also given the error bar of the hidden "
+                    "point (for the predicted latent and for the ceiling), and the error bar alone as a reference")
     ap.add_argument("--out", default=None)
     ap.add_argument("--save-npz", default=None)
     a = ap.parse_args(argv)
@@ -510,7 +525,7 @@ def main(argv=None):
     results = {}
     for ck in a.ckpts:
         for w in a.window:
-            r = run(ck, mode, a.data, a.split, a.fit_split, a.n_fit, a.n_stars, a.stride, a.seed, a.save_npz, window=w or None, unit=a.unit, decoder_1d=a.decoder_1d)
+            r = run(ck, mode, a.data, a.split, a.fit_split, a.n_fit, a.n_stars, a.stride, a.seed, a.save_npz, window=w or None, unit=a.unit, decoder_1d=a.decoder_1d, decoder_err=a.decoder_err)
             if r is not None:
                 results[r[0]] = r[1]
     if a.out:
