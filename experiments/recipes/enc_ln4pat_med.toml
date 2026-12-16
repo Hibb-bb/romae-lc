@@ -1,0 +1,9 @@
+# enc_ln4pat_med: enc_ln4pat with only the median removed and nothing squeezed: (mag - median) / 0.2.
+# The end of the sweep of the turning point (see enc_ln4pat_s02). 0.2 mag is a fixed unit that keeps the
+# values of a typical star near 1; it does not change what the model can learn.
+# The only difference from enc_ln4pat is the scaling.
+extends = "enc_ln4pat.toml"
+
+[data]
+norm = "center"
+norm_soft = 0.2

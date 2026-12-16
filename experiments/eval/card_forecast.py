@@ -272,10 +272,12 @@ def explained(z: np.ndarray, z_base: np.ndarray) -> dict:
     return dict(explained=(cb - c) / (cb - 1.0) if cb > 1.0 else float("nan"), chi2=c, chi2_base=cb)
 
 
-def mag_units(v, sig_v, soft):
+def mag_units(v, sig_v, soft, scale="asinh"):
     """Values and errors of the asinh scaling (:func:`src.data.normalize`: ``v = asinh((y - median) / soft)``,
     ``sig_v = err / (soft * sqrt(1 + ((y - median) / soft) ** 2))``) back in magnitudes: ``(y - median, err)``."""
     v = np.asarray(v, dtype=np.float64)
+    if scale == "center":  # (y - median) / soft
+        return soft * v, np.asarray(sig_v, dtype=np.float64) * soft
     return soft * np.sinh(v), np.asarray(sig_v, dtype=np.float64) * soft * np.cosh(v)
 
 
@@ -290,7 +292,7 @@ def decode_1d(x_fit, y_fit, x_new, bins=1000):
     return np.interp(x_new, bx, by[first])
 
 
-def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None, unit="model", soft=None, decoder_1d=False, decoder_err=False):
+def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None, unit="model", soft=None, decoder_1d=False, decoder_err=False, scale="asinh"):
     """Fit the latent decoder on the tokens of the ``star_train`` stars and score every row on the others.
 
     ``unit="mag"`` with ``soft`` (a run with the asinh scaling): every row is scored in magnitudes with the real
@@ -310,10 +312,10 @@ def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None, unit="model"
     m_model = m  # the decoder is fitted on the values the model was given
     log_sig = np.log(np.clip(np.asarray(sig, dtype=np.float64), 1e-6, None))[:, None]  # in the model's unit
     in_mag = unit == "mag" and soft is not None
-    back = (lambda v: soft * np.sinh(np.asarray(v, dtype=np.float64))) if in_mag else (lambda v: v)
+    back = (lambda v: mag_units(v, 0.0, soft, scale)[0]) if in_mag else (lambda v: v)
     if in_mag:
-        m, sig = mag_units(m, sig, soft)
-        vis = [mag_units(mw, sw, soft) for mw, sw in zip(W["m"], W["sig"])]
+        m, sig = mag_units(m, sig, soft, scale)
+        vis = [mag_units(mw, sw, soft, scale) for mw, sw in zip(W["m"], W["sig"])]
         W = dict(W, m=[a for a, _ in vis], sig=[b for _, b in vis])
     tr = star_train[star]
     te = ~tr
@@ -404,7 +406,7 @@ def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None, unit="model"
     out["n"], out["gap_median_days"] = int(len(idx)), float(np.median(dtj))
     if save_npz:
         path = save_npz.replace(".npz", f"_{label}.npz")
-        np.savez(path, dt=dtj, m_j=yj, sig_j=sj, row_names=np.array(list(rows)), yhat=np.stack([rows[k] for k in rows]), cls=cls, nctx=Hn["nctx"][idx], n30=Hn["n30"][idx])
+        np.savez(path, dt=dtj, m_j=yj, sig_j=sj, row_names=np.array(list(rows)), yhat=np.stack([rows[k] for k in rows]), cls=cls, nctx=Hn["nctx"][idx], n30=Hn["n30"][idx], star=star[idx], win=wi)
         print("saved", path, flush=True)
     return out
 
@@ -484,7 +486,8 @@ def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000,
     Hn, W = collect(model, ds, spec, cfg.window, recs, mode, dev)
     label = run_name(ckpt) + mode.suffix + (f"_w{int(window)}" if window else "")
     nk = norm_kwargs(dargs)
-    res = score(Hn, W, recs, star_train, label, rng, mode, save_npz, unit=unit, soft=nk.get("soft") if nk.get("scale") == "asinh" else None, decoder_1d=decoder_1d, decoder_err=decoder_err)
+    res = score(Hn, W, recs, star_train, label, rng, mode, save_npz, unit=unit, soft=nk.get("soft") if nk.get("scale") in ("asinh", "center") else None, decoder_1d=decoder_1d, decoder_err=decoder_err,
+                scale=nk.get("scale", "asinh"))
     res["seconds"] = round(time.time() - t0)
     return label, res
 

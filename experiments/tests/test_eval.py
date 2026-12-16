@@ -208,3 +208,18 @@ def test_supervised_baseline_trains_resumes_and_loads(tmp_path):
     assert ckpt["args"]["supervised"] and ckpt["cls_head"]["weight"].shape[0] == len(ckpt["classes"])
     enc, _ = load_encoder(tmp_path / "mae.pt")  # the head is not part of the model: it loads like any masked autoencoder
     assert enc.dim == ckpt["cls_head"]["weight"].shape[1]
+
+
+def test_center_scaling_removes_only_the_median():
+    from experiments.eval.card_forecast import mag_units
+    from src.data import Record, normalize
+
+    rng = np.random.default_rng(1)
+    n = 120
+    y = (14.0 + 2.0 * np.sin(np.linspace(0, 9, n))).astype(np.float32)
+    err = (0.02 + 0.05 * rng.random(n)).astype(np.float32)
+    rec = Record(t=np.linspace(0, 200, n), y=y, err=err, band=np.zeros(n, dtype=np.int64), label=0, period=1.0)
+    out = normalize(rec, scale="center", soft=0.2)
+    assert np.allclose(out.y, (y - np.median(y)) / 0.2, atol=1e-4) and np.allclose(out.err, err / 0.2, rtol=1e-5)
+    mag, sig = mag_units(out.y, out.err, 0.2, "center")
+    assert np.allclose(mag, y - np.median(y), atol=1e-4) and np.allclose(sig, err, rtol=1e-5)
