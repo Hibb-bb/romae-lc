@@ -1,0 +1,13 @@
+# enc_ln4pat_p2: enc_ln4pat with a target two numbers wide. The only difference is jepa_proj.
+# Why (2026-12-16): the learned target of enc_ln4pat is one number per point, a function of the point's
+# brightness, and it folds: it rises up to 0.09 mag fainter than the band median and then comes back down
+# (experiments.eval.target_fold). Two brightnesses then share one target; 20 % of the points lie past the
+# fold. With two numbers a bend in one of them loses nothing as long as the other differs there.
+# A function of one number draws a curve in the plane, so SIGReg cannot reach 0 here; it keeps pushing the
+# two numbers apart, which is what is wanted.
+# Judge it with experiments.eval.target_fold (the share of points whose target no longer tells their
+# brightness), not with the loss. A short run (3,500 steps) is enough for a first look.
+extends = "enc_ln4pat.toml"
+
+[jepa]
+jepa_proj = 2
