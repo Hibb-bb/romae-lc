@@ -223,3 +223,18 @@ def test_center_scaling_removes_only_the_median():
     assert np.allclose(out.y, (y - np.median(y)) / 0.2, atol=1e-4) and np.allclose(out.err, err / 0.2, rtol=1e-5)
     mag, sig = mag_units(out.y, out.err, 0.2, "center")
     assert np.allclose(mag, y - np.median(y), atol=1e-4) and np.allclose(sig, err, rtol=1e-5)
+
+
+def test_target_fold_tells_a_folded_target_from_a_one_to_one_one():
+    from experiments.eval.target_fold import decode_share, turning_points
+
+    rng = np.random.default_rng(0)
+    x = np.linspace(-3, 3, 6001)
+    y = rng.uniform(-3, 3, 5000)
+    fold = lambda v: -np.abs(v - 1.0)  # rises to 1, then comes back: -1 and 3 share a target
+    assert np.allclose(turning_points(x, fold(x)), [1.0], atol=0.01) and len(turning_points(x, x**3)) == 0
+    same = lambda v: v
+    one = decode_share(x, x[:, None], y, y[:, None], 0.01, 0.2, same, rng)
+    bent = decode_share(x, fold(x)[:, None], y, fold(y)[:, None], 0.01, 0.2, same, rng)
+    two = decode_share(x, np.c_[fold(x), x], y, np.c_[fold(y), y], 0.01, 0.2, same, rng)  # a second number undoes the fold
+    assert one["wrong"] < 0.01 and two["wrong"] < 0.01 and bent["wrong"] > 0.2
