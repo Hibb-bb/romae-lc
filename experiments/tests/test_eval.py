@@ -238,3 +238,12 @@ def test_target_fold_tells_a_folded_target_from_a_one_to_one_one():
     bent = decode_share(x, fold(x)[:, None], y, fold(y)[:, None], 0.01, 0.2, same, rng)
     two = decode_share(x, np.c_[fold(x), x], y, np.c_[fold(y), y], 0.01, 0.2, same, rng)  # a second number undoes the fold
     assert one["wrong"] < 0.01 and two["wrong"] < 0.01 and bent["wrong"] > 0.2
+
+
+def test_intersection_keeps_stars_in_the_same_split_of_both_sets():
+    from experiments.make_intersection import common_ids
+
+    a = dict(train=["1", "2", "3"], validation=["4"], test=["5", "6"])
+    b = dict(train=["2", "3", "9"], validation=["5"], test=["6", "4"])
+    keep, crossed = common_ids(a, b)
+    assert keep == dict(train={"2", "3"}, validation=set(), test={"6"}) and crossed == 2  # 4 and 5 changed split
