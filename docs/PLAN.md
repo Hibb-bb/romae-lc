@@ -296,6 +296,11 @@ Tests and evaluation, not yet agreed:
   Lyrae, binaries with a drifting period). A quick check on the mean state of `enc_ln4k` and `enc_ln4ka`
   gave about random (AUROC 0.41 to 0.60 inside RR Lyrae, 0.67 inside binaries; preliminary). Not tried:
   the surprise score (the model's own prediction error per window).
+- A model trained on ATLAS alone (asked by the collaborator, noted 2026-12-17; the user wants to come back
+  to it the same afternoon). It is for the collaborator's other project, not a row of this paper (user,
+  2026-12-17), so it does not touch the survey design of 2026-12-15. To settle: a new run on
+  `PC_matches_v2/ATLASxPC` with the main recipe, or the three-survey model we already have, which has seen
+  ATLAS; and which scaling, once the turning point is chosen.
 - A fourth survey as an unseen test. Scope set by the user on 2026-12-10: ground surveys only (CSS, LINEAR,
   PTF, PS1, PGIR); space surveys (TESS, Gaia light curves) are out for now.
 - Larger ASAS-SN and ATLAS sets, like the 780k ZTF catalogue of Chen: the ASAS-SN variable star catalogues

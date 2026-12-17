@@ -1,0 +1,13 @@
+# enc_ln4pact_s02: enc_ln4pact (training windows of 100, 250, 500 and 1,000 days) with the turning point of
+# the asinh scaling at 0.2 mag (as in enc_ln4pat_s02). The only difference from enc_ln4pact is norm_soft.
+# First use (2026-12-17): the two models for the collaborator's project, one on ZTF and one on ATLAS, each
+# trained on the stars that are in both surveys (experiments.make_intersection: 40,518 train stars):
+#   --data <isect>/ZTFxPC     and     --data <isect>/ATLASxPC
+# Mixed windows because the embeddings are handed over at several window lengths, and a model trained on
+# 250 days only is worse at 1,000 days. ATLAS is sparse: watch how many stars have a valid window at 100 days.
+# steps: 100,000 = those of enc_ln4pact (107,200 on 43,404 ZTF stars) for 40,518 stars. Pass --steps for less.
+extends = "enc_ln4pact.toml"
+steps = 100000
+
+[data]
+norm_soft = 0.2
