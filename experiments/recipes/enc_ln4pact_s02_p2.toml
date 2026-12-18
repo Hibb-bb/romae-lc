@@ -1,0 +1,7 @@
+# enc_ln4pact_s02_p2: enc_ln4pact_s02 (training windows of 100, 250, 500 and 1,000 days, asinh turning point
+# 0.2 mag) with a target two numbers wide. The only difference from enc_ln4pact_s02 is jepa_proj.
+# See enc_ln4pat_s02_p2 for why. Steps: those of enc_ln4pact_s02 (100,000); three-survey data: --steps 152000.
+extends = "enc_ln4pact_s02.toml"
+
+[jepa]
+jepa_proj = 2
