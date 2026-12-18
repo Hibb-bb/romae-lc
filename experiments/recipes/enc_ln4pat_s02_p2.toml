@@ -1,0 +1,12 @@
+# enc_ln4pat_s02_p2: enc_ln4pat_s02 (asinh turning point 0.2 mag) with a target two numbers wide.
+# The only difference from enc_ln4pat_s02 is jepa_proj. Decided by the user on 2026-12-18: more than one number.
+# Why: with one number nothing forbids a fold, it only became rare with the wider scaling (5 % of the points
+# decoded to the wrong brightness on ZTF after a full run). With two numbers a bend in one loses nothing
+# while the other differs there. In the 3,500-step test (0.05 scaling) the two-number target was also decoded
+# wrong less often under noise (2.2 % against 4.9 % at noise 0.1; 18 % against 29 % at 0.3).
+# A short run cannot show a fold (it grows late): judge a full run, by `fold_wrong` in the log (every
+# validation step) and experiments.eval.target_fold at the end. Compare with enc_ln4pat_s02 on the same data.
+extends = "enc_ln4pat_s02.toml"
+
+[jepa]
+jepa_proj = 2

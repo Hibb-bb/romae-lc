@@ -35,6 +35,30 @@ forecast, about 0.015 on class F1). How the pick is made:
    more than 0.03 (two times the seed noise); or the period score falls below the standard scaling. A lower
    forecast score alone does not count: with asinh the model must predict the real amplitude.
    Still open inside asinh: the loss per window (`enc_ln4kpaw` against `enc_ln4kpa`).
+   The turning point of asinh is 0.2 mag (`norm_soft = 0.2`, recipe `enc_ln4pat_s02`; fixed by the user on
+   2026-12-18; the user had reopened this one setting on 2026-12-16). Why not 0.05: class F1 on ZTF is about
+   .03 lower (validation .602 against .618 / .607; test .599 against .632 / .632; one seed of 0.05, seed noise
+   about .012). Why not the median only: the readouts cannot tell it from 0.2 (validation, two seeds each:
+   class F1 .612 / .613, log-period R2 .845 / .841), so the tie-break is the balance inside a batch
+   (long-period variables carry 27 % of the batch signal with the median only, 8 % with 0.2) and a limit on
+   outliers. Seed noise measured here, to judge later runs: about .012 on class F1, .03 to .07 on the
+   forecast cards.
+   The scaling does NOT decide the fold of the learned target (share of points decoded to the wrong
+   brightness, full runs, experiments.eval.target_fold): `enc_ln4pat` with 0.05 has 0.1 % on ZTF and 33 % on
+   three surveys; 0.2 has 5 % on ZTF (two seeds, wiggles in the far tails), 2.8 % with mixed windows on ZTF
+   and 8.4 % on ATLAS (two turns at +0.18 and +0.31 mag); the median only 8 %. So the fold depends on the data
+   or the run, and a one-number target can fold with any scaling. (An earlier note here gave 17.5 % for 0.05
+   on ZTF: that was `enc_ln4ka`, another recipe.) A 3,500-step run cannot show a fold; it grows late.
+   The target is two numbers wide (`jepa_proj = 2`; decided by the user on 2026-12-18; recipes
+   `enc_ln4pat_s02_p2` and `enc_ln4pact_s02_p2`): a bend in one number loses nothing while the other differs
+   there. Not yet shown by a full run. The fold share is logged at every validation step (`fold_wrong`).
+   The control is the one-number three-survey run with 0.2 (`enc_ln4pat_s02_union`).
+   Mixed windows are in (training windows of 100, 250, 500 and 1,000 days; decided by the user on 2026-12-18).
+   Evidence: three surveys, 0.05, test: class F1 .719 against .698, period within 10 % .773 against .751,
+   forecast .02 to .05 lower; ZTF, 0.2, test: class .639 against .632 / .632, period within 10 % .760 against
+   .700 / .704, forecast level (the mixed run has 7 % fewer stars and twice the steps).
+   So the candidate for the final recipe is `enc_ln4pact_s02_p2` (mixed windows, 0.2, target two wide). It
+   needs one full run before the tuning starts.
 3. Class balance and long windows: a soft no. Off in the base recipe; simple switches to try again with a
    larger pretraining set.
 4. Synthetic stars: off. They belong to the period paper.
