@@ -330,13 +330,22 @@ def score(Hn, W, recs, star_train, label, rng, mode, save_npz=None, unit="model"
             "target latent [mlp] (ceiling)": back(mlp.predict(sc.transform(Hn["target"][idx]))),
             "window mean": np.array([W["m"][w].mean() for w in win[idx]])})
     if decoder_err:
-        sc_e = StandardScaler().fit(np.c_[Hn["target"][sub], log_sig[sub]])
-        mlp_e = MLPRegressor(hidden_layer_sizes=(256, 256), max_iter=80, early_stopping=True, random_state=0).fit(
-            sc_e.transform(np.c_[Hn["target"][sub], log_sig[sub]]), m_model[sub])
-        rows["predicted latent [mlp + error bar]"] = back(mlp_e.predict(sc_e.transform(np.c_[Hn["pred"][idx], log_sig[idx]])))
-        rows["target latent [mlp + error bar] (ceiling)"] = back(mlp_e.predict(sc_e.transform(np.c_[Hn["target"][idx], log_sig[idx]])))
-        rows["error bar alone [mlp]"] = back(MLPRegressor(hidden_layer_sizes=(64, 64), max_iter=40, early_stopping=True, random_state=0)
-                                             .fit(log_sig[sub], m_model[sub]).predict(log_sig[idx]))
+        # With the asinh scaling the error in the model's unit is err / (soft * sqrt(1 + x^2)), x the hidden value over
+        # soft: it holds the size of the hidden value (not its sign). Alone that gives little, but next to a latent that
+        # knows the sign it gives the value away. So with unit="mag" the same rows are also made with the error in
+        # magnitudes, which says nothing of the hidden value: those are the rows to quote.
+        kinds = [("error bar", log_sig)]
+        if in_mag:
+            kinds.append(("error bar in mag", np.log(np.clip(sig, 1e-6, None))[:, None]))
+        for kind, ls in kinds:
+            sc_e = StandardScaler().fit(np.c_[Hn["target"][sub], ls[sub]])
+            mlp_e = MLPRegressor(hidden_layer_sizes=(256, 256), max_iter=80, early_stopping=True, random_state=0).fit(
+                sc_e.transform(np.c_[Hn["target"][sub], ls[sub]]), m_model[sub])
+            rows[f"predicted latent [mlp + {kind}]"] = back(mlp_e.predict(sc_e.transform(np.c_[Hn["pred"][idx], ls[idx]])))
+            rows[f"target latent [mlp + {kind}] (ceiling)"] = back(mlp_e.predict(sc_e.transform(np.c_[Hn["target"][idx], ls[idx]])))
+            sc_a = StandardScaler(with_mean=kind != "error bar", with_std=kind != "error bar").fit(ls[sub])  # the first kind as it was
+            rows[f"{kind} alone [mlp]"] = back(MLPRegressor(hidden_layer_sizes=(64, 64), max_iter=40, early_stopping=True, random_state=0)
+                                               .fit(sc_a.transform(ls[sub]), m_model[sub]).predict(sc_a.transform(ls[idx])))
     if decoder_1d and Hn["target"].shape[1] == 1:
         fit = np.flatnonzero(tr)
         rows["predicted latent [1-d]"] = back(decode_1d(Hn["target"][fit, 0], m_model[fit], Hn["pred"][idx, 0]))
