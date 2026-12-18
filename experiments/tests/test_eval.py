@@ -247,3 +247,26 @@ def test_intersection_keeps_stars_in_the_same_split_of_both_sets():
     b = dict(train=["2", "3", "9"], validation=["5"], test=["6", "4"])
     keep, crossed = common_ids(a, b)
     assert keep == dict(train={"2", "3"}, validation=set(), test={"6"}) and crossed == 2  # 4 and 5 changed split
+
+
+def test_the_fold_share_is_logged_and_does_not_change_training(tmp_path, monkeypatch):
+    import json
+
+    import torch
+
+    from experiments import train
+    from experiments.tests.test_tied import RECIPES, TOY
+
+    def go(out):
+        train.main(["--recipe", str(RECIPES / "enc_ln4pat.toml")] + TOY + ["--steps", "4", "--eval-every", "2", "--out", str(out)])
+        rows = [json.loads(line) for line in (out / "log.jsonl").read_text().splitlines()]
+        return torch.load(out / "mae.pt", map_location="cpu", weights_only=False)["state_dict"], [r for r in rows if r["kind"] == "eval"]
+
+    w_on, ev_on = go(tmp_path / "on")
+    monkeypatch.setattr(train, "target_fold_stats", lambda run: {})
+    w_off, ev_off = go(tmp_path / "off")
+    assert ev_on and all(0.0 <= r["fold_wrong"] <= 1.0 and r["fold_turns"] >= 0 for r in ev_on)
+    assert all("fold_wrong" not in r for r in ev_off)
+    assert all(torch.equal(w_on[k], w_off[k]) for k in w_on)  # the same weights, bit for bit
+    same = ("val_loss", "probe_macro_f1", "logP_r2", "shuffle_score")
+    assert [[r[k] for k in same] for r in ev_on] == [[r[k] for k in same] for r in ev_off]

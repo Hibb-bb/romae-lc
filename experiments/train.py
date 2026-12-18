@@ -812,6 +812,24 @@ def validation_losses(run: Run) -> tuple[float, float]:
 
 
 @torch.no_grad()
+def target_fold_stats(run: Run, max_points: int = 200_000) -> dict:
+    """The fold check of the tied target on the points of the validation records (:mod:`experiments.eval.target_fold`):
+    ``fold_wrong`` (share of points decoded to the wrong brightness from their own target at noise 0.02),
+    ``fold_wrong_n01`` (at noise 0.1), ``fold_miss`` and ``fold_turns`` (how often the target changes direction, summed
+    over its numbers). Empty without a tied target. A logged number only: it draws from its own random numbers."""
+    if not getattr(run.model, "target_tied", False) or not run.val_kept:
+        return {}
+    from experiments.data import norm_kwargs
+    from experiments.eval.target_fold import fold_numbers
+
+    rng = np.random.default_rng(run.args.seed)
+    y = np.concatenate([np.asarray(r.y, dtype=np.float32).reshape(-1) for r in run.val_kept])
+    y = y[rng.permutation(len(y))[:max_points]]
+    f = fold_numbers(run.model, y, run.spec.n_channels, norm_kwargs(run.args), noises=(0.02, 0.1), rng=rng)
+    return dict(fold_wrong=f["noise 0.02"]["wrong"], fold_wrong_n01=f["noise 0.1"]["wrong"], fold_miss=f["noise 0.02"]["miss"],
+                fold_turns=int(sum(len(t) for t in f["turns"])))  # fmt: skip
+
+
 def evaluate(run: Run, train_stats: dict) -> dict:
     """The periodic validation: the two validation losses, the class and period probes (fitted on train
     records, scored on validation records) and the time-shuffle score. Writes an ``eval`` row and returns it.
@@ -841,11 +859,13 @@ def evaluate(run: Run, train_stats: dict) -> dict:
         batch_size=args.batch_size,
         seed=args.seed,
     )
+    fold = target_fold_stats(run)
     model.train()
     m = dict(
         step=run.step,
         elapsed=run.elapsed,
         **train_stats,
+        **fold,
         val_loss=v_loss,
         val_loss_block=v_loss_block,
         probe_acc=pr["acc"],
@@ -862,7 +882,8 @@ def evaluate(run: Run, train_stats: dict) -> dict:
     )
     print(
         f"  eval @ {run.step}: val recon {v_loss:.4f} (stretches hidden {v_loss_block:.4f}) | {describe_probe(pr)} | "
-        f"shuffle {sh:.3f} | {time.time() - t0:.0f}s",
+        f"shuffle {sh:.3f} | {time.time() - t0:.0f}s"
+        + (f" | fold: {fold['fold_wrong']:.1%} decoded wrong, {fold['fold_turns']} turns" if fold else ""),
         flush=True,
     )
     run.log.write(kind="eval", **m)
@@ -880,6 +901,7 @@ def evaluate(run: Run, train_stats: dict) -> dict:
             "val/logP_r2_by_superclass": pr["r2_by_superclass"],
             "val/shuffle_score": sh,
             "val/eval_seconds": time.time() - t0,
+            **{f"val/{k}": v for k, v in fold.items()},
             **{f"train_mean/{k}": v for k, v in train_stats.items()},
         },
         step=run.step,

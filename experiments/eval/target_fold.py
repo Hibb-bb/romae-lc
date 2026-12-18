@@ -46,25 +46,22 @@ def decode_share(grid_x: np.ndarray, grid_t: np.ndarray, y: np.ndarray, t_y: np.
     return dict(wrong=float(np.mean(err > tol)), miss=float(err.mean() / max(base, 1e-12)))
 
 
-def run(ckpt, data=None, split="validation", max_points=400000, noises=(0.02, 0.1, 0.3), tol=None, seed=0):
-    rng = np.random.default_rng(seed)
-    model, meta = load_mae(ckpt, "cpu")
-    if not getattr(model, "target_tied", False):
-        raise SystemExit(f"{ckpt}: no tied target")
-    ns = data_args_from(meta.args, argparse.Namespace(data=data, max_rows=None, surveys=None))
-    nk = norm_kwargs(ns)
-    y = np.concatenate([r.y for r in load_data(ns, splits=(split,))[split]]).astype(np.float32)
-    y = y[rng.permutation(len(y))[:max_points]]
+def fold_numbers(model, y: np.ndarray, n_channels: int, nk: dict, noises=(0.02, 0.1, 0.3), tol=None, rng=None) -> dict:
+    """The fold check of ``model`` on the scaled brightness values ``y`` (``nk``: the scaling, as ``norm_kwargs``
+    gives it). Uses its own random numbers and no gradient, so it can run inside training."""
+    rng = rng if rng is not None else np.random.default_rng(0)
+    y = np.asarray(y, dtype=np.float32)
     soft = nk.get("soft", 0.05)
     to_unit = {"asinh": lambda v: soft * np.sinh(v), "center": lambda v: soft * v}.get(nk.get("scale"), lambda v: v)
     unit = "mag" if nk.get("scale") in ("asinh", "center") else "the star's own spread"
     tol = tol if tol is not None else (0.05 if unit == "mag" else 0.5)
+    dev = next(model.parameters()).device
 
     def target(v):
-        x = torch.zeros(len(v), meta.spec.n_channels)
-        x[:, 0] = torch.as_tensor(v)
+        x = torch.zeros(len(v), n_channels, device=dev)
+        x[:, 0] = torch.as_tensor(v, device=dev)
         with torch.no_grad():
-            return model.tied_target(x).numpy()
+            return model.tied_target(x).float().cpu().numpy()
 
     grid = np.linspace(np.percentile(y, 0.05), np.percentile(y, 99.95), 20001).astype(np.float32)
     gt, ty = target(grid), target(y)
@@ -73,6 +70,19 @@ def run(ckpt, data=None, split="validation", max_points=400000, noises=(0.02, 0.
     out["turns_in_unit"] = [[round(float(to_unit(np.float64(q))), 3) for q in tk] for tk in out["turns"]]
     for s in noises:
         out[f"noise {s:g}"] = decode_share(grid, gt, y, ty, s, tol, to_unit, rng)
+    return out
+
+
+def run(ckpt, data=None, split="validation", max_points=400000, noises=(0.02, 0.1, 0.3), tol=None, seed=0):
+    rng = np.random.default_rng(seed)
+    model, meta = load_mae(ckpt, "cpu")
+    if not getattr(model, "target_tied", False):
+        raise SystemExit(f"{ckpt}: no tied target")
+    ns = data_args_from(meta.args, argparse.Namespace(data=data, max_rows=None, surveys=None))
+    y = np.concatenate([r.y for r in load_data(ns, splits=(split,))[split]]).astype(np.float32)
+    y = y[rng.permutation(len(y))[:max_points]]
+    out = fold_numbers(model, y, meta.spec.n_channels, norm_kwargs(ns), noises, tol, rng)
+    unit, tol = out["unit"], out["tol"]
     print(f"[{run_name(ckpt)}] target {out['proj']} wide, scaling {out['scaling']}; turns ({unit}): {out['turns_in_unit']}\n   "
           + " | ".join(f"noise {s:g}: wrong by more than {tol:g} {out[f'noise {s:g}']['wrong']:.1%}, miss {out[f'noise {s:g}']['miss']:.3f}" for s in noises), flush=True)
     return out
