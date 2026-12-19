@@ -1,0 +1,20 @@
+# bl_mae2: the masked autoencoder baseline, matched to the candidate final recipe enc_ln4pact_s02_p2
+# (2026-12-18). bl_mae matched the older main recipe (enc_ln4pat). Since then four settings of the data and
+# the encoder changed in ours, and none of them is about JEPA, so the baselines get them too
+# (docs/BASELINES.md: only the training loss may differ):
+# - norm_soft = 0.2: the asinh turning point (0.05 before).
+# - windows = [100, 250, 500, 1000] with lam_max = 2000: training windows of mixed length.
+# - spectral_rel = 0.00025: the period layer's frequency grid twice as fine (needed for the long windows).
+# - steps: twice those of bl_mae, as in ours. 107,200 on ZTF. Pass the SAME --steps as our run on the same
+#   data: 165,000 on ZTF + ASAS-SN + CSS (run D).
+# Everything else is bl_mae: the decoder rebuilds the brightness of the hidden points, mask_ratio 0.85.
+# Mixed windows were never run with this loss: run the 60-step check (experiments/jobs/smoke.sh) first.
+# Scored like ours: validation and the cards keep the 250-day window.
+extends = "bl_mae.toml"
+steps = 107200
+[data]
+norm_soft = 0.2
+windows = [100.0, 250.0, 500.0, 1000.0]
+lam_max = 2000.0
+[model]
+spectral_rel = 0.00025

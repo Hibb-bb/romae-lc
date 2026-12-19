@@ -62,6 +62,19 @@ The baselines (decided 2026-12-15):
 | Supervised: the same encoder trained with the class labels | Ready: recipe `bl_sup` (`--supervised`: a linear head on the window's state, cross-entropy loss, nothing hidden; the head is saved as `cls_head`). A reference row for classification only |
 | Hand-made features, random weights | Reference rows |
 
+The matched recipes (2026-12-18): `bl_mae2`, `bl_romae2`, `bl_sup2`. The candidate final recipe of our model
+(`enc_ln4pact_s02_p2`) differs from the older main recipe in four settings of the data and the encoder, none
+of them about JEPA: the asinh turning point (0.2 mag), training windows of mixed length (100, 250, 500 and
+1,000 days), the period layer's frequency grid (twice as fine) and twice the steps. The `...2` recipes are
+the old baseline recipes with these four settings, so only the training loss differs from ours again. The
+paper's baseline rows come from them, not from `bl_mae`, `bl_romae`, `bl_sup` (those match `enc_ln4pat`).
+
+- Steps: the same as our run on the same data. 107,200 on ZTF (in the recipe); `--steps 165000` on run D
+  (ZTF + ASAS-SN + CSS, 65,942 training stars).
+- Run the 60-step check first (`experiments/jobs/smoke.sh`): mixed windows were never run on a GPU with
+  these losses. Four steps on simulated data on a CPU pass (2026-12-18).
+- If the tuning changes the steps of our model, the baselines are run again at the new length.
+
 Three kinds of pairs for the contrastive loss and DINOv2; the kind is the one setting to tune:
 
 1. two views of one window (what our model uses);
