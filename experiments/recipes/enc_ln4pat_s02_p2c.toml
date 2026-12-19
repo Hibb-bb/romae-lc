@@ -1,0 +1,25 @@
+# enc_ln4pat_s02_p2c: enc_ln4pat_s02_p2 with chunk targets. The only difference is target_chunk.
+# A side experiment (user, 2026-12-18), outside the frozen recipe. The question (the collaborator's): the target
+# of a hidden point is a function of that point alone, so are we predicting a latent or regressing a re-coded
+# brightness? The rule tried here: the target of a hidden GROUP is the encoder's output on that group alone.
+# - The points dropped inside a local view's stretch are groups of one: the tied target, as before.
+# - The points outside the stretch (the chunks before and after it) are one group: the encoder runs on them
+#   alone (brightness only, no error), then the shared projection head, and the output at a point is its target.
+#   Standardised over the batch by themselves. The prediction loss sends no gradient into them; SIGReg reads
+#   them in one pool with the tied targets.
+# What is different from enc_le3 / enc_le4 / enc_le3s (encoder targets; the target turned into the time, then
+# the band): the tied targets stay in every batch and share the projection head (two numbers), so the head
+# must keep serving the brightness; the chunk encoder sees no visible point.
+# What it could give: a target with less measurement noise than one point (most on noisy surveys).
+# Watch in the log (the old faults showed late, up to 18,000 steps):
+# - lejepa_chunk_mag_r2: what a straight-line read of the chunk target gives of the point's brightness, inside
+#   a window. Must stay high. Below about 0.5 the idea has failed: stop.
+# - lejepa_chunk_time_r2, lejepa_chunk_band_r2: may be above 0, must not take over.
+# - lejepa_chunk_within: far from 0 (0 = one code per chunk).
+# - lejepa_pred_r2_chunk, lejepa_pred_r2_point; lejepa_chunk_share (share of the counted pairs with a chunk target).
+# Judge with the "last 10 %" forecast card (it hides a chunk), class and period on validation, and fold_wrong,
+# next to enc_ln4pat_s02_p2 on the same data.
+extends = "enc_ln4pat_s02_p2.toml"
+
+[jepa]
+target_chunk = true

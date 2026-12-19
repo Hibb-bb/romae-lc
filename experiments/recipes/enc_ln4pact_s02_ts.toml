@@ -1,0 +1,18 @@
+# enc_ln4pact_s02_ts: enc_ln4pact_s02 with the gradient of the prediction loss cut at the target
+# (--target-stop, opened for the tied target on 2026-12-19). The only difference from enc_ln4pact_s02.
+# Why: the learned target folds on the ATLAS overlap set (two brightness values get one target value): 8.4 %
+# of the points are decoded to the wrong brightness with a target one number wide (enc_ln4pact_s02), 7.3 %
+# with two (enc_ln4pact_s02_p2: both numbers turn at +0.24 mag). So the width is not the cause. The guess
+# tested here: the prediction loss may change the target, so the target drifts toward what is easy to predict;
+# rare faint points (eclipse dips) that are hard to predict get mapped onto common values. With the gradient
+# cut, the prediction loss cannot move the target of a point; SIGReg still shapes the targets, and the
+# projection head still learns from the prediction side (it is applied to the predictor's output too).
+# Test bed: the ATLAS overlap set, where the fold shows by step 25,000 (3.5 % with two numbers):
+#   --data <isect>/ATLASxPC, the full schedule (100,000 steps), read at step 25,000 and stopped there or run on.
+# Watch in the log: fold_wrong at every validation step (wanted: near 0, against the one-number ATLAS run at
+# the same step), lejepa_pred_r2 (must still rise), target std 1.000.
+# The old --target-stop runs (enc_le3s, enc_le3sa) failed with encoder-made targets; this target is the input
+# layer on the brightness alone, which cannot hold the time or the band.
+extends = "enc_ln4pact_s02.toml"
+[jepa]
+target_stop = true
