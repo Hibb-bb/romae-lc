@@ -1,0 +1,7 @@
+# bl_sup2: the supervised baseline, matched to the candidate final recipe enc_ln4pact_s02_p2 (see bl_mae2 for
+# what "matched" means: scaling 0.2, mixed windows, the finer grid of the period layer, twice the steps).
+# As bl_sup: a linear head on the window's state and a cross-entropy loss, nothing hidden, no loss against
+# the catalogue period. A reference row for classification only: it uses every label of the training split.
+extends = "bl_romae2.toml"
+[train]
+supervised = true
