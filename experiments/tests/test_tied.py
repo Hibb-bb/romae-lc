@@ -428,7 +428,7 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, pred_norm="none",
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, target_chunk=False, pred_norm="none",
                                                  pred_cond="none", freeze_encoder=False, pred_fresh=False, target_eps=1e-8)
 
 
@@ -1109,11 +1109,10 @@ def test_target_stop_cuts_the_gradient_of_the_prediction_loss(le3s_run):
     assert torch.allclose(res[0][3], res[1][3], atol=1e-6) and res[1][3].abs().max() > 0
 
 
-def test_target_stop_needs_encoder_targets():
+def test_target_stop_needs_the_no_ema_form():
     kw = dict(decoder=dict(d_model=16, nhead=2, depth=1), encoder=dict(d_model=16, nhead=2, depth=1), n_channels=4, n_axes=2, proj_dim=4)
-    for bad in (dict(target_stop=True), dict(no_ema=True, target_tied=True, target_stop=True)):
-        with pytest.raises((ValueError, TypeError)):
-            TokenJEPA(**kw, **bad)
+    with pytest.raises((ValueError, TypeError)):
+        TokenJEPA(**kw, target_stop=True)
 
 
 # ------------------------------------------------------------------------ the target from the model's own input layer

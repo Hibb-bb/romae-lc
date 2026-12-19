@@ -29,7 +29,7 @@ def take(values, positions, order):
 
 
 def make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_drop, window, min_tokens=8,
-               keep_glob=None, n_thin=0, keep_thin=0.12, band_task=0.0):
+               keep_glob=None, n_thin=0, keep_thin=0.12, band_task=0.0, return_span=False):
     """Keep masks ``[(n_glob + n_loc + n_thin), b, n]`` of the views of one window batch, in that order.
 
     - Global views: the whole window, each real token kept with probability ``keep_glob`` (None: ``keep``).
@@ -47,13 +47,17 @@ def make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_dro
     point of the other bands, none of that band (the band of a random real point, so a band with more points
     is taken more often). This is the question of the cross-survey card: see every band but one, predict that
     one. A row whose other bands hold fewer than ``min_tokens`` points keeps its local view as drawn. With 0
-    nothing is drawn for it, so the views of a seed are unchanged."""
+    nothing is drawn for it, so the views of a seed are unchanged.
+
+    ``return_span``: also return ``spans [n_loc, b, n]``, the real points inside the stretch of every local view
+    (kept or not). A local view that became the whole window (``band_task``) has every real point in it. Nothing
+    more is drawn for it."""
     b, n = pad.shape
     dev = pad.device
     real = ~pad
     n_real = real.sum(1).float()
     keep_glob = keep if keep_glob is None else keep_glob
-    out = []
+    out, spans = [], []
     for v in range(n_glob + n_loc + n_thin):
         r = torch.rand(b, n, device=dev)
         anchor_idx = torch.where(real, torch.rand(b, n, device=dev), torch.full((b, n), -1.0, device=dev)).argmax(1)
@@ -85,5 +89,10 @@ def make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_dro
             others = real & (positions[:, 1] != positions[:, 1].gather(1, one[:, None]))
             task = task & (others.sum(1) >= min_tokens)
             kv = torch.where(task[:, None], others, kv)
+            span = torch.where(task[:, None], real, span)
+        if return_span and n_glob <= v < n_glob + n_loc:
+            spans.append(span)
         out.append(kv)
+    if return_span:
+        return torch.stack(out), (torch.stack(spans) if spans else pad.new_zeros(0, b, n))
     return torch.stack(out)

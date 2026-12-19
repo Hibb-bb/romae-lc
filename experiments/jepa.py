@@ -201,6 +201,7 @@ class TokenJEPA(nn.Module):
         pred_hidden: bool = False,
         target_alone: bool = False,
         target_stop: bool = False,
+        target_chunk: bool = False,
         pred_norm: str = "none",
         pred_cond: str = "none",
         target_eps: float = 1e-8,
@@ -325,8 +326,21 @@ class TokenJEPA(nn.Module):
         # not reshape the target into what the predictor is told (the time in enc_le3, the band in enc_le4).
         # SIGReg still reads the targets with their gradient, so it still keeps their spread. No EMA copy.
         self.target_stop = bool(target_stop)
-        if self.target_stop and (self.target_tied or not self.no_ema):
-            raise ValueError("target_stop needs the no-EMA form with encoder targets (not the tied target)")
+        # With the tied target too (2026-12-19): the prediction loss reads the tied targets without their gradient,
+        # so it cannot bend the map from brightness to target toward what is easy to predict (the guess for the
+        # fold: rare faint points mapped onto common values). The projection head still gets the gradient of the
+        # prediction side (it is applied to the predictor's output too), and SIGReg shapes the targets as before.
+        if self.target_stop and not self.no_ema:
+            raise ValueError("target_stop needs the no-EMA form")
+        # target_chunk (tied target with target_input="embed", views_predict="local"): the hidden points OUTSIDE the
+        # stretch of a local view (the chunks before and after it) get a target made with their neighbours: the
+        # encoder run on those points alone (brightness only, the other value channels at 0), then the shared
+        # projection head, taken at the point. The points dropped inside the stretch keep the tied target. One
+        # rule: the target of a hidden group is the encoder on that group alone; a single point is the group of
+        # one. The prediction loss sends no gradient into the chunk targets; SIGReg reads them with their gradient.
+        self.target_chunk = bool(target_chunk)
+        if self.target_chunk and not (self.target_tied and self.target_input == "embed" and self.no_ema):
+            raise ValueError("target_chunk needs the no-EMA form with the tied target and target_input='embed'")
         # pred_norm (tied target): how the prediction error of a window is scaled before the windows are averaged.
         # "none": as it is (every hidden point counts the same). "window": divided by the variance of the window's
         # own targets (all its real points), so the loss of a window is the share of that star's variation that was
@@ -373,6 +387,7 @@ class TokenJEPA(nn.Module):
                     **({"pred_hidden": True} if self.pred_hidden else {}),
                     **({"target_alone": True} if self.target_alone else {}),
                     **({"target_stop": True} if self.target_stop else {}),
+                    **({"target_chunk": True} if self.target_chunk else {}),
                     **({"pred_norm": self.pred_norm} if self.pred_norm != "none" else {}),
                     **({"pred_cond": self.pred_cond} if self.pred_cond != "none" else {}))
 
@@ -664,6 +679,7 @@ class TokenJEPA(nn.Module):
 
 
 WINDOW_VAR_FLOOR = 1e-2  # in units of the batch variance of the targets (1 with target_norm)
+CHUNK_MIN = 8  # target_chunk: the fewest points of a chunk that is encoded as a group
 
 
 def window_variance(T: torch.Tensor, pad: torch.Tensor, floor: float = WINDOW_VAR_FLOOR) -> torch.Tensor:
@@ -721,8 +737,13 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         raise ValueError("thin views only feed the star-level term: the model has no star head (star_proj)")
     ts = enc.spectral.time_scale if enc.spectral is not None else 1.0
     t_days = (positions[:, 0].float() - 1.0) * ts
+    chunk = bool(getattr(model, "target_chunk", False))
     keeps = make_views(t_days, positions, pad, n_glob, n_loc, keep, local_span, band_drop, window,
-                       keep_glob=keep_glob, n_thin=n_thin, keep_thin=keep_thin, band_task=band_task)
+                       keep_glob=keep_glob, n_thin=n_thin, keep_thin=keep_thin, band_task=band_task, return_span=chunk)
+    if chunk:
+        keeps, spans = keeps
+        if predict != "local" or model.pred_norm == "window" or model.sig_group == "window":
+            raise ValueError("target_chunk needs predict='local', and neither pred_norm nor sig_group 'window'")
     V = n_glob + n_loc  # the views of the token-level loss; the thin views come after them in ``keeps``
 
     def encode(kv, vals_in=None):  # kv [m, b, n] -> per view-row packed outputs
@@ -768,6 +789,24 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         T = model.tied_target(values, pad)  # [b, n, D]
         D = T.shape[-1]
         has_t = keeps[:n_glob].any(0)  # the points in at least one global view, as without the option
+        if chunk:
+            # The chunk of a local view: the real points outside its stretch. A chunk of fewer than CHUNK_MIN points
+            # gives no chunk targets (its points keep the tied target); its row is encoded as the whole window so
+            # that no row is empty, and the result is not used. This pass comes after everything that reads the
+            # spectral layer's last output.
+            cmask = (~pad)[None] & ~spans  # [n_loc, b, n]
+            cmask = cmask & (cmask.sum(2, keepdim=True) >= CHUNK_MIN)
+            c_on = cmask.any(2)  # [n_loc, b]
+            v0 = torch.zeros_like(values)
+            v0[..., 0] = values[..., 0]
+            xc, _, _, oc, vpc = encode(torch.where(c_on[..., None], cmask, (~pad)[None].expand(n_loc, -1, -1)), v0)
+            zc = model.proj((xc[:, 1:] if enc.use_cls else xc).float()).float()  # [n_loc b, kc, D]
+            c_real = ~vpc & c_on.reshape(-1)[:, None]
+            with torch.autocast(zc.device.type, enabled=False):  # mean 0 and spread 1 over the chunk targets of the batch
+                zr = zc[c_real].double()
+                if zr.shape[0] > 1:
+                    zc = ((zc.double() - zr.mean(0)) / (zr.var(0) + model.target_eps).sqrt()).float()
+            Tc = zc.new_zeros(n_loc * b, n, D).scatter(1, oc[..., None].expand(-1, -1, D), zc).view(n_loc, b, n, D)
     else:
         zg = model.proj((tok_g if tok_t is None else tok_t).float()).float()  # [G b, kg, D]; float32 under autocast too
         zl = model.proj(tok_l.float()).float()
@@ -801,12 +840,22 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         kept = keeps[n_glob if predict == "local" else 0:V].gather(2, qo[None].expand(n_pred, -1, -1))
         count = ((~qpad)[None] & ~kept).float()  # [n_pred, b, k]
         z_all = T[~pad]
+        Tpred = Tq[None]
+        if chunk:
+            # the target of a (local view, query point) pair: the chunk target outside the view's stretch (no
+            # gradient from the prediction loss), the tied target inside it
+            in_c = cmask.gather(2, qo[None].expand(n_pred, -1, -1))  # [n_pred, b, k]
+            Tcq = Tc.gather(2, qo[None, ..., None].expand(n_pred, -1, -1, D))
+            Tpred = torch.where(in_c[..., None], Tcq.detach(), Tq[None])
+            z_all = torch.cat([z_all, zc[c_real]])  # SIGReg: the tied and the chunk targets, one pool
+        if model.target_stop:  # the prediction loss reads the targets without their gradient (SIGReg keeps it)
+            Tpred = Tpred.detach()
         with torch.autocast(pred.device.type, enabled=False):
-            err = ((pred - Tq[None]) ** 2).mean(-1)  # [n_pred, b, k]
+            err = ((pred - Tpred) ** 2).mean(-1)  # [n_pred, b, k]
             mse = (err * count).sum() / count.sum().clamp(min=1)
             l_pred = mse
             if model.pred_norm == "window":
-                l_pred = ((err / window_variance(T, pad)[None, :, None]) * count).sum() / count.sum().clamp(min=1)
+                l_pred = ((err / window_variance(T.detach() if model.target_stop else T, pad)[None, :, None]) * count).sum() / count.sum().clamp(min=1)
             if model.sig_group == "window":
                 l_sig, sig_n = sigreg_windows(T, pad, num_slices=model.sig_slices, official=True)
             else:
@@ -844,10 +893,23 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
                 var = float(t_cnt.var(0).mean()) if t_cnt.shape[0] > 1 else 0.0
                 stats.update(hidden_share=float(count.sum() / (w.sum() * n_pred).clamp(min=1)), pred_r2=1.0 - float(l_pred) / var if var > 0 else 0.0)
         if tied:
-            t_cnt = Tq[None].expand(n_pred, -1, -1, -1)[count > 0]  # the targets of the counted pairs
+            t_cnt = Tpred.expand(n_pred, -1, -1, -1)[count > 0]  # the targets of the counted pairs
             var = float(t_cnt.var(0).mean()) if t_cnt.shape[0] > 1 else 0.0
-            stats.update(tied_std=float(z_all.std(0).mean()), hidden_share=float(count.sum() / (w.sum() * n_pred).clamp(min=1)),
+            stats.update(tied_std=float(T[~pad].std(0).mean()), hidden_share=float(count.sum() / (w.sum() * n_pred).clamp(min=1)),
                          pred_r2=1.0 - float(mse) / var if var > 0 else 0.0, tied_within=within_share(T, pad))
+            if chunk:
+                def r2_of(sel):  # the prediction score over the counted pairs of one kind of target
+                    cs = count * sel.float()
+                    tt = Tpred.expand(n_pred, -1, -1, -1)[cs > 0]
+                    vv = float(tt.var(0).mean()) if tt.shape[0] > 1 else 0.0
+                    return 1.0 - float((err * cs).sum() / cs.sum().clamp(min=1)) / vv if vv > 0 else 0.0
+                no_c = pad | ~cmask[0]  # the first local view's chunk, in the window layout
+                stats.update(chunk_share=float((count * in_c.float()).sum() / count.sum().clamp(min=1)),
+                             pred_r2_chunk=r2_of(in_c), pred_r2_point=r2_of(~in_c), chunk_std=float(zc[c_real].std(0).mean()),
+                             chunk_within=within_share(Tc[0], no_c), chunk_mag_r2=read_within(Tc[0], values[..., 0], no_c),
+                             chunk_time_r2=read_within(Tc[0], t_days, no_c), chunk_tied_r2=read_within(Tc[0], T[..., 0], no_c))
+                if positions.shape[1] > 1:
+                    stats["chunk_band_r2"] = read_within(Tc[0], positions[:, 1].float(), no_c)
             if model.pred_norm == "window":  # 1 - the loss: the mean share of a window's variation that is predicted
                 stats["pred_r2_window"] = 1.0 - float(l_pred)
         stats.update({f"period_{k}_global": v for k, v in hits(f_g).items()})
