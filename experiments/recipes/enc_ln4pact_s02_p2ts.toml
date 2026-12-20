@@ -1,0 +1,11 @@
+# enc_ln4pact_s02_p2ts: enc_ln4pact_s02_p2 (the candidate recipe, target two numbers wide) with the gradient
+# of the prediction loss cut at the target (--target-stop). The only difference from enc_ln4pact_s02_p2.
+# Why: with a one-number target the cut kept the fold away on the ATLAS overlap set (enc_ln4pact_s02_ts on
+# Quest: fold_wrong 0.1-0.2 % through step 25,000, no turning points; without the cut the two-number run had
+# 6.9 % at step 15,000). This run asks the same of the two-number target.
+# Test bed: --data <isect>/ATLASxPC, the full schedule (100,000 steps). Watch fold_wrong at every validation
+# step, lejepa_pred_r2 (must still rise), target std 1.000.
+extends = "enc_ln4pact_s02_p2.toml"
+
+[jepa]
+target_stop = true
