@@ -265,6 +265,34 @@ def test_card_end_to_end(caches, tmp_path):
     assert 0.0 <= sp["balanced_accuracy"] <= 1.0 and sp["n_test_stars"] == r["n"] and sp["surveys"] == ["ATLAS", "ZTF"]
 
 
+def test_card_scores_validation_stars(caches, tmp_path):
+    """--score-split validation: the validation stars of the score cache are scored, the epoch is picked on a
+    tenth of the fit train stars, and no star is on two sides. The default (test) is as before."""
+    res = cx.main(["--fit", str(caches["ZTF"]), str(caches["ASASSN"]), "--score", str(caches["ATLAS"]), "--pair-cache", str(caches["ZTF"]),
+                   "--score-split", "validation", "--out", str(tmp_path), "--name", "val"] + PROBE)  # fmt: skip
+    assert res["score_split"] == "validation"
+    atl = cx.star_table(cx.load_cache(caches["ATLAS"]), "validation")
+    n = res["n"]
+    assert n["test_stars"] == atl["n_all"] and n["test_used"] == len(atl["ids"])
+    assert n["validation_stars"] == 0 and n["train_dropped_is_test_star"] == 0
+    held = n["train_held_out_to_pick_the_epoch"]
+    assert held > 0 and n["validation_used"] == held and n["train_used"] + held == n["train_stars"] - n["train_no_valid_window"]
+    # the held-out part is cut by star: a star with a ZTF row and an ASAS-SN row has both on one side
+    tr = [cx.star_table(cx.load_cache(caches[s]), "train") for s in ("ZTF", "ASASSN")]
+    ids = np.concatenate([t["ids"] for t in tr])
+    import zlib
+    pick = np.array([zlib.crc32(i.encode()) % 10 == 0 for i in ids])
+    assert pick.sum() == held and not set(ids[pick]) & set(ids[~pick])
+    for task in ("class", "logp"):
+        assert len(res[task]["mean"]["seeds"]) == 3
+    # retrieval on the validation stars both surveys have
+    ztf = set(cx.star_table(cx.load_cache(caches["ZTF"]), "validation")["ids"])
+    assert res["retrieval"]["n"] == len(ztf & set(atl["ids"])) > 0
+    # the default is the test split
+    res = cx.main(["--fit", str(caches["ZTF"]), "--score", str(caches["ZTF_test"]), "--out", str(tmp_path), "--name", "t"] + PROBE)
+    assert res["score_split"] == "test" and "train_held_out_to_pick_the_epoch" not in res["n"] and res["n"]["validation_stars"] > 0
+
+
 def _class_vectors(path, out):
     """A copy of a cache whose window latents are a one-hot vector of the star's class NAME."""
     c = torch.load(path, map_location="cpu", weights_only=False)

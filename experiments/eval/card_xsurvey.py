@@ -41,11 +41,18 @@ What it reports, on the test stars of the score cache:
         --score-fit R/latents_min2_ATLAS.pt --epochs 40
 
 The result goes to ``experiments/results/xsurvey/NAME.json``.
+
+``--score-split validation`` scores the VALIDATION stars of the score cache and leaves the test stars alone
+(for choices made before the final test). The pair cache and ``--test-ids-from`` then use their validation
+split too. The validation stars of the fit caches are then not used: the epoch is picked on a fixed tenth of
+the fit train stars (by the Gaia id, so all rows of a star are on one side), and the probe is fitted on the
+rest. In the output the scored stars keep the key ``test``; ``score_split`` says which split they are.
 """
 from __future__ import annotations
 
 import argparse
 import time
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -222,6 +229,8 @@ def parse_args(argv=None):
     p.add_argument("--test-ids-from", nargs="*", default=[], help="test caches; score only the test stars that every one of them also has (same stars for every survey)")
     p.add_argument("--classes", nargs="*", default=None, help="score these class names only (default: the classes both sides have, no anomaly classes)")
     p.add_argument("--tasks", nargs="+", default=["class", "logp"], choices=["class", "logp"])
+    p.add_argument("--score-split", default="test", choices=["test", "validation"],
+                   help="the split of the score cache that is scored. validation: the test stars stay untouched, and the epoch is picked on a tenth of the fit train stars")
     p.add_argument("--name", default=None, help="name of the JSON file (default: RUN_FIT_to_SCORE)")
     p.add_argument("--out", default="experiments/results/xsurvey", help="folder of the JSON file")
     card_class.add_probe_args(p)
@@ -247,8 +256,11 @@ def run(args) -> dict:
     # ---- the star tables, and how many stars each step drops
     n = {}
     offsets = np.concatenate([[0], np.cumsum([c["z"].shape[0] for c in fits])])[:-1].tolist()
-    parts = {s: [star_table(c, s) for c in fits] for s in ("train", "validation")}
-    test = star_table(score, "test")
+    held = args.score_split == "validation"  # the scored stars are validation stars: pick the epoch on a part of train
+    parts = {s: [star_table(c, s) for c in fits] for s in (("train",) if held else ("train", "validation"))}
+    if held:
+        parts["validation"] = [take(t, np.zeros(len(t["ids"]), dtype=bool)) | dict(n_all=0, n_no_window=0) for t in parts["train"]]
+    test = star_table(score, args.score_split)
     for s in ("train", "validation"):
         n[f"{s}_stars"] = sum(t["n_all"] for t in parts[s])
         n[f"{s}_no_valid_window"] = sum(t["n_no_window"] for t in parts[s])
@@ -257,7 +269,7 @@ def run(args) -> dict:
     tabs["test"] = test
     # same test stars for every survey, when asked
     for path in args.test_ids_from:
-        other = set(star_table(load_cache(path), "test")["ids"].tolist())
+        other = set(star_table(load_cache(path), args.score_split)["ids"].tolist())
         keep = np.array([i in other for i in tabs["test"]["ids"]], dtype=bool)
         n[f"test_not_in:{path}"] = int((~keep).sum())
         tabs["test"] = take(tabs["test"], keep)
@@ -267,6 +279,10 @@ def run(args) -> dict:
         keep = np.array([i not in test_ids for i in tabs[s]["ids"]], dtype=bool)
         n[f"{s}_dropped_is_test_star"] = int((~keep).sum())
         tabs[s] = take(tabs[s], keep)
+    if held:
+        pick = np.array([zlib.crc32(str(i).encode()) % 10 == 0 for i in tabs["train"]["ids"]], dtype=bool)
+        tabs["validation"], tabs["train"] = take(tabs["train"], pick), take(tabs["train"], ~pick)
+        n["train_held_out_to_pick_the_epoch"] = int(pick.sum())
     train_ids = set(tabs["train"]["ids"].tolist())
     keep = np.array([i not in train_ids for i in tabs["validation"]["ids"]], dtype=bool)
     n["validation_dropped_is_train_star"] = int((~keep).sum())
@@ -289,7 +305,7 @@ def run(args) -> dict:
           f"stars left out of the class probe for their class: " + ", ".join(f"{s} {n[f'{s}_class_not_scored']}" for s in ("train", "validation", "test")), flush=True)
 
     results = dict(name=name, fit=[describe(c) for c in fits], score=describe(score), pair=describe(pair) if pair else None, commit=git_commit(),
-                   labels=labels, classes=class_info, n=n, probe=dict(pools=args.pools, seeds=args.seeds, epochs=args.epochs))
+                   labels=labels, classes=class_info, n=n, score_split=args.score_split, probe=dict(pools=args.pools, seeds=args.seeds, epochs=args.epochs))
 
     # ---- 1 and 2: the class probe and the log-period probe
     tasks = [t for t in args.tasks if min(n_task[t].values()) > 0 and (t != "class" or labels)]
@@ -310,7 +326,7 @@ def run(args) -> dict:
 
     # ---- 3 and 4: retrieval and the survey probe
     if pair is not None:
-        ptest = star_table(pair, "test")
+        ptest = star_table(pair, args.score_split)
         ia, ib = match(tabs["test"]["ids"], ptest["ids"])
         fit_mu, fit_sd = tabs["train"]["mean"].mean(0), tabs["train"]["mean"].std(0) + 1e-6
         if len(ia) < 2:
@@ -344,7 +360,7 @@ def run(args) -> dict:
     for task, keys in (("class", ("macro_f1", "acc")), ("logp", ("r2", "rec10"))):
         for pool, res in results.get(task, {}).items():
             ms = res["mean_std"]
-            print(f"[{name}] TEST {task}/{pool}: " + "  ".join(f"{k} {ms[k][0]:.4f} ± {ms[k][1]:.4f}" for k in keys) + f"  ({n_task[task]['test']} test stars)", flush=True)
+            print(f"[{name}] {args.score_split.upper()} {task}/{pool}: " + "  ".join(f"{k} {ms[k][0]:.4f} ± {ms[k][1]:.4f}" for k in keys) + f"  ({n_task[task]['test']} test stars)", flush=True)
     results["seconds"] = time.time() - t0
     out = Path(args.out) / f"{name}.json"
     write_json(out, results)
