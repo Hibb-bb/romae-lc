@@ -65,6 +65,80 @@ def gen_mask(
     return mask | (idx >= (n - extra)[:, None])
 
 
+class KernelMix(nn.Module):
+    """A kernel average over the points of one set, added to each point's own embedding.
+
+    ``out_i = x_i + gate * (avg_i - x_i)``, where ``avg_i`` is a weighted mean of the ``x_j`` of the same set
+    (the point itself included) and the weights of every kernel sum to 1::
+
+        w_k(i, j)  ~  exp(-|t_i - t_j| / tau_k) * exp(-|lam_i - lam_j| / ell)
+        avg_i = sum_k pi_k * sum_j w_k(i, j) x_j
+
+    - ``taus``: the time scales in days. They are FIXED (a buffer). A learned time scale could grow until every
+      point gets the average of its window, which is one code per window.
+    - ``pi`` (learned): how much each time scale counts (softmax of ``scale_logits``, uniform at the start).
+    - ``ell`` (learned, kept within 0.03 .. 3): the scale of the wavelength gap, in the units of the wavelength
+      position (log wavelength).
+    - ``gate`` (learned): ``gate_max * tanh(gate_raw)``, 0 at the start, never beyond ``gate_max``. At 0 the
+      layer returns its input unchanged. With ``gate_max = 0.5`` a point always keeps at least half of itself.
+
+    No error bar is in the weights: faint points have larger error bars, so such a mean leans to the bright
+    part of the cycle. ``pad`` (True = not in the set) points get no weight in any other point's mean."""
+
+    def __init__(self, time_scale: float, taus=(0.01, 0.1, 1.0, 10.0), ell: float = 0.25, gate_max: float = 0.5):
+        super().__init__()
+        self.time_scale, self.ell0, self.gate_max = float(time_scale), float(ell), float(gate_max)
+        taus = [float(v) for v in taus]
+        if not taus or min(taus) <= 0 or self.ell0 <= 0 or not 0 < self.gate_max <= 1:
+            raise ValueError("KernelMix: taus and ell must be positive, gate_max within (0, 1]")
+        self.register_buffer("taus", torch.tensor(taus, dtype=torch.float32))
+        self.gate_raw = nn.Parameter(torch.zeros(()))
+        self.scale_logits = nn.Parameter(torch.zeros(len(taus)))
+        self.log_ell = nn.Parameter(torch.tensor(math.log(self.ell0)))
+
+    @property
+    def hparams(self) -> dict:
+        return dict(time_scale=self.time_scale, taus=self.taus.tolist(), ell=self.ell0, gate_max=self.gate_max)
+
+    @property
+    def gate(self) -> torch.Tensor:
+        return self.gate_max * torch.tanh(self.gate_raw)
+
+    @property
+    def ell(self) -> torch.Tensor:
+        return self.log_ell.clamp(math.log(0.03), math.log(3.0)).exp()
+
+    def numbers(self) -> dict:
+        """The learned numbers, to log: the gate, the wavelength scale and the share of every time scale."""
+        with torch.no_grad():
+            pi = torch.softmax(self.scale_logits.float(), 0)
+            out = dict(gate=float(self.gate), ell=float(self.ell))
+            out.update({f"w{k}": float(p) for k, p in enumerate(pi)})
+            return out
+
+    def weights(self, positions: torch.Tensor, pad: torch.Tensor | None = None) -> torch.Tensor:
+        """``[B, N, N]``: row i holds the weights of point i's mean (each row sums to 1)."""
+        t = positions[:, 0].float() * self.time_scale
+        logit = -(t[:, :, None] - t[:, None, :]).abs()[:, None] / self.taus.view(1, -1, 1, 1)  # [B, K, N, N]
+        if positions.shape[1] > 1:
+            lam = positions[:, 1].float()
+            logit = logit - ((lam[:, :, None] - lam[:, None, :]).abs() / self.ell)[:, None]
+        if pad is not None:
+            n = pad.shape[1]
+            off = pad[:, None, :] & ~torch.eye(n, dtype=torch.bool, device=pad.device)[None]  # a point always sees itself
+            logit = logit.masked_fill(off[:, None], float("-inf"))
+        pi = torch.softmax(self.scale_logits.float(), 0)
+        return (torch.softmax(logit, -1) * pi.view(1, -1, 1, 1)).sum(1)
+
+    def forward(self, x: torch.Tensor, positions: torch.Tensor, pad: torch.Tensor | None = None) -> torch.Tensor:
+        """``x [B, N, D]``, ``positions [B, n_axes, N]`` (time axis 0, wavelength axis 1), ``pad [B, N]``."""
+        with torch.autocast(x.device.type, enabled=False):
+            xf = x.float()
+            avg = self.weights(positions, pad) @ xf
+            out = xf + self.gate * (avg - xf)
+        return out.to(x.dtype)
+
+
 def _init_weights(m: nn.Module) -> None:
     if isinstance(m, nn.Linear):
         nn.init.trunc_normal_(m.weight, std=0.02)
@@ -129,6 +203,7 @@ class RoMAEBase(nn.Module):
         abs_timescales=None,
         spectral: dict | None = None,
         attn_pool: int = 0,
+        mix: dict | None = None,
     ):
         super().__init__()
         self.cfg = config(encoder)
@@ -163,6 +238,9 @@ class RoMAEBase(nn.Module):
                     f"rope layout uses {block.n_axes} axes, n_axes={n_axes}"
                 )
         self.projection = nn.Linear(n_channels, self.cfg.d_model)
+        # the kernel mix (off by default): each point's value embedding is mixed with those of its neighbours in
+        # time and wavelength, see KernelMix. The callers of ``embed`` must then pass the padding.
+        self.mix = KernelMix(**mix) if mix else None
         # Absolute time features (NeRF-style): sines and cosines of the time
         # since the window's start (position units, the CLS sits at 0) at
         # every timescale in ``abs_timescales``, projected and added to the
@@ -224,6 +302,7 @@ class RoMAEBase(nn.Module):
             spectral=None if self.spectral is None else self.spectral.hparams,
             # only when present, so the constructors that take hparams but predate the head still work
             **({"attn_pool": self.n_attn_pool} if self.n_attn_pool > 0 else {}),
+            **({"mix": self.mix.hparams} if self.mix is not None else {}),
         )
 
     def pool_vector(self, x: torch.Tensor, pad_mask: torch.Tensor | None) -> torch.Tensor:
@@ -249,12 +328,15 @@ class RoMAEBase(nn.Module):
             x = layer(x, r, mask)
         return x
 
-    def embed(self, values: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def embed(self, values: torch.Tensor, positions: torch.Tensor, pad_mask: torch.Tensor | None = None) -> torch.Tensor:
         """Token embeddings ``[B, N, d_model]`` of ``values [B, N, C]``: the
         value projection plus, with ``abs_timescales``, the absolute time
         features of ``positions [B, n_axes, N]`` (time axis 0, whose origin
-        1.0 is the window's start)."""
+        1.0 is the window's start). With the kernel mix, the value embeddings
+        of the real points (``pad_mask`` False) are mixed with each other first."""
         x = self.projection(values)
+        if self.mix is not None:
+            x = self.mix(x, positions, pad_mask)
         if self.abs_proj is not None:
             ang = (positions[:, 0].float() - 1.0)[..., None] / self.abs_timescales
             feats = torch.cat([torch.sin(ang), torch.cos(ang)], -1)
@@ -288,7 +370,7 @@ class RoMAEBase(nn.Module):
         CLS token a batch with no tokens at all (``N == 0``) raises
         ``ValueError``."""
         x, positions, pad_mask = self.add_cls(
-            self.embed(values, positions), positions, pad_mask
+            self.embed(values, positions, pad_mask), positions, pad_mask
         )
         if x.shape[1] == 0:
             raise ValueError(
@@ -624,7 +706,7 @@ def _mae_forward(
         raise ValueError("mask selects no tokens; nothing to reconstruct")
     m_pos, m_pad = split(pos_t, mask).transpose(1, 2), split(pad_mask, mask)
     v_pos, v_pad = split(pos_t, ~mask).transpose(1, 2), split(pad_mask, ~mask)
-    x = encoder.embed(split(values, ~mask), v_pos)
+    x = encoder.embed(split(values, ~mask), v_pos, v_pad)
 
     v_values = split(values, ~mask)
     x, v_pos, v_pad = encoder.add_cls(x, v_pos, v_pad)

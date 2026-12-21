@@ -428,7 +428,7 @@ def test_recipes():
     assert {k for k in ls1 if ls1[k] != lts1[k]} == {"recipe", "target_tied", "jepa_proj"}  # the star term of enc_ls1
     assert (lts1["star_weight"], lts1["star_lambda"], lts1["star_pool"]) == (1.0, 0.02, "mean")
     assert lt1["wandb_group"] == "lejepa" and lt1["spectral_aux"] == 0.5 and lt1["phase_rope"] == 4 and lt1["steps"] == le1["steps"]
-    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, target_chunk=False, pred_norm="none",
+    assert train.TARGET_OPTION_DEFAULTS == dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, target_chunk=False, mix_kernel=False, pred_norm="none",
                                                  pred_cond="none", freeze_encoder=False, pred_fresh=False, target_eps=1e-8)
 
 

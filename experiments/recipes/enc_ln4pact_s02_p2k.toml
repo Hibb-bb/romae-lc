@@ -1,0 +1,22 @@
+# enc_ln4pact_s02_p2k: enc_ln4pact_s02_p2 (the fixed recipe) with the kernel mix of the input layer
+# (--mix-kernel, src.model.KernelMix). The only difference from enc_ln4pact_s02_p2. A side experiment.
+# What it does: each point's value embedding becomes the point plus gate x (a kernel average of its
+# neighbours - the point). Four FIXED time scales (0.01, 0.1, 1, 10 days), one learned wavelength scale,
+# weights that sum to 1. The gate starts at 0 (the run starts as enc_ln4pact_s02_p2) and stays within 0.5.
+# Same side only: the encoder mixes the points of its view; the target of a hidden point is the mix over
+# the hidden points of the view that predicts it, scaled with the mean and variance of the point targets.
+# It replaces the chunk targets (enc_ln4pat_s02_p2c), which gave two kinds of target and broke the read of
+# the forecast at the end of a window.
+# Watch in the log:
+# - lejepa_mix_gate (does the model want the mix at all), lejepa_mix_w0..w3 (which time scales), lejepa_mix_ell.
+# - lejepa_mix_std: near 1 (below 1: the mix shrinks the targets). lejepa_mix_within: far from 0 (0 = one
+#   code per window, the shortcut). lejepa_mix_shift: how far the mixed targets are from the point targets.
+# - lejepa_mix_mag_r2 (the target still tells the brightness), lejepa_mix_time_r2 and lejepa_mix_band_r2
+#   (near 0: the target tells neither the time nor the band).
+# - lejepa_pred_r2: a fast rise together with a falling mix_within is the shortcut, not learning.
+# fold_wrong and the fold check read the plain point target, not the mixed one.
+# Judge on ZTF next to enc_ln4pact_s02_p2_ztf (107,200 steps): class and period on validation, the forecast cards.
+extends = "enc_ln4pact_s02_p2.toml"
+
+[jepa]
+mix_kernel = true
