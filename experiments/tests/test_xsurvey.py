@@ -293,6 +293,49 @@ def test_card_scores_validation_stars(caches, tmp_path):
     assert res["score_split"] == "test" and "train_held_out_to_pick_the_epoch" not in res["n"] and res["n"]["validation_stars"] > 0
 
 
+def test_align_rows(caches, tmp_path):
+    """--align: "none" is the card without the flag; centre, spread and rotation run and move the latents;
+    the rotation lowers the fit error on the matched stars and needs a pair cache."""
+    base = ["--fit", str(caches["ZTF"]), "--score", str(caches["ATLAS"]), "--pair-cache", str(caches["ZTF"]), "--score-split", "validation",
+            "--out", str(tmp_path)] + PROBE  # fmt: skip
+    plain = cx.main(base + ["--name", "plain"])
+    assert "align" not in plain and "aligned" not in plain["retrieval"]
+    none = cx.main(base + ["--name", "none", "--align", "none"])
+    assert none["class"]["mean"]["mean_std"] == plain["class"]["mean"]["mean_std"]
+    for kind in ("centre", "spread"):
+        r = cx.main(base + ["--name", kind, "--align", kind])
+        assert r["align"]["kind"] == kind and r["align"]["n_train_stars"] > 0
+        assert 0.0 <= r["retrieval"]["aligned"]["score_to_pair"]["top1"] <= 1.0
+        assert np.isfinite(r["class"]["mean"]["mean_std"]["macro_f1"]).all()
+        assert r["logp"]["mean"]["mean_std"] != plain["logp"]["mean"]["mean_std"]  # the latents did move
+    r = cx.main(base + ["--name", "rot", "--align", "rotation"])
+    assert r["align"]["n_matched"] > 0 and r["align"]["fit_error_after"] <= r["align"]["fit_error_before"]
+    with pytest.raises(SystemExit, match="needs --pair-cache"):
+        cx.main(["--fit", str(caches["ZTF"]), "--score", str(caches["ATLAS"]), "--score-split", "validation", "--out", str(tmp_path),
+                 "--name", "rot2", "--align", "rotation"] + PROBE)  # fmt: skip
+
+
+def test_align_rotation_finds_a_known_rotation():
+    """Score survey = the pair survey turned by a known rotation, shifted and stretched: the move brings it back."""
+    rng = np.random.default_rng(0)
+    d, n = 6, 400
+    q, _ = np.linalg.qr(rng.standard_normal((d, d)))
+    zb = rng.standard_normal((n, d)).astype(np.float32)
+    za = (zb @ q.T * 2.0 + 3.0).astype(np.float32)
+
+    def cache(z, path):
+        ids = [str(i) for i in range(n)]
+        return dict(z=torch.from_numpy(z), n_tokens=torch.full((n,), 99), start=torch.zeros(n), splits={"train": [0, n]}, ptr={"train": torch.arange(n + 1)},
+                    objects={"train": dict(gaia_id=ids, fine=["A"] * n, period=torch.ones(n))}, meta=dict(min_tokens=1), path=path)
+
+    a, b = cache(za, "a"), cache(zb, "b")
+    mu, sd = torch.from_numpy(zb).mean(0), torch.from_numpy(zb).std(0) + 1e-6
+    move, info = cx.make_align(argparse.Namespace(align="rotation", pair_fit=None), a, b, [], mu, sd, set())
+    assert info["n_matched"] == n and info["fit_error_after"] < 0.01 < info["fit_error_before"]
+    err = np.abs(move(za) - (zb - mu.numpy()) / sd.numpy())  # not exact: the scatter is taken per dimension
+    assert err.mean() < 0.05 and err.max() < 0.3
+
+
 def _class_vectors(path, out):
     """A copy of a cache whose window latents are a one-hot vector of the star's class NAME."""
     c = torch.load(path, map_location="cpu", weights_only=False)
