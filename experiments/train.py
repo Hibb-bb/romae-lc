@@ -123,7 +123,7 @@ REMOVED_OPTIONS = dict(
 VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_thin=0, view_keep_thin=0.12, star_pool="mean")
 #: The same for the tied target (``--target-tied``): a checkpoint without the flag resumes with it off.
 #: ``--target-input``: a checkpoint from before the flag resumes with "values" (the whole value row).
-TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, target_chunk=False, pred_norm="none", pred_cond="none",
+TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, target_chunk=False, mix_kernel=False, pred_norm="none", pred_cond="none",
                               freeze_encoder=False, pred_fresh=False, target_eps=1e-8)
 #: The same for how the training stars are drawn: a checkpoint from before these flags resumes with them off.
 DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None, class_balance=0.0, supervised=False)
@@ -269,6 +269,11 @@ def add_train_args(parser) -> None:
                    help="--target-tied --target-input embed --views-predict local: the hidden points outside a local view's stretch get "
                         "a target made with their neighbours (the encoder on those points alone, then the projection head); the points "
                         "dropped inside the stretch keep the tied target. No gradient from the prediction loss into these targets")
+    g.add_argument("--mix-kernel", action="store_true",
+                   help="--target-tied --target-input embed --views-predict local: the input layer mixes each point's value embedding "
+                        "with its neighbours in time and wavelength (src.model.KernelMix: four fixed time scales, a gate that starts "
+                        "at 0 and stays within 0.5). The encoder mixes the points of its view, and the target of a hidden point is "
+                        "the mix over the hidden points of that view. Not with --target-chunk")
     g.add_argument("--target-stop", action="store_true",
                    help="--jepa-no-ema: the prediction loss sends no gradient into the target (encoder targets or the tied target), "
                         "so it cannot turn the target into what the predictor is told or into what is easy to predict. "
@@ -362,6 +367,10 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
     if args.target_chunk and not (args.target_tied and args.target_input == "embed" and args.views_predict == "local"
                                   and args.sig_group == "batch" and args.pred_norm == "none"):
         parser.error("--target-chunk needs --target-tied --target-input embed --views-predict local, and neither --sig-group nor --pred-norm window")
+    if args.mix_kernel and not (args.jepa and args.jepa_no_ema and args.target_tied and args.target_input == "embed" and args.views_predict == "local"
+                                and args.sig_group == "batch" and args.pred_norm == "none" and not args.target_chunk):
+        parser.error("--mix-kernel needs --jepa --jepa-no-ema --target-tied --target-input embed --views-predict local, "
+                     "neither --sig-group nor --pred-norm window, and not --target-chunk")
     if args.target_stop and not (args.jepa and args.jepa_no_ema):
         parser.error("--target-stop needs --jepa --jepa-no-ema")
     if args.target_err != "log" and (args.target_tied or not (args.jepa and args.jepa_no_ema)):
@@ -506,6 +515,7 @@ def build_model(args, ckpt, spec: TokenSpec, ladder: Ladder, fail: Callable) -> 
             **(dict(target_alone=True) if args.target_alone else {}),
             **(dict(target_stop=True) if args.target_stop else {}),
             **(dict(target_chunk=True) if args.target_chunk else {}),
+            **(dict(mix=dict(time_scale=ladder.time_scale)) if args.mix_kernel else {}),
             **(dict(pred_norm=args.pred_norm) if args.pred_norm != "none" else {}),
             **(dict(pred_cond=args.pred_cond) if args.pred_cond != "none" else {}),
         )  # fmt: skip

@@ -176,6 +176,7 @@ class TokenJEPA(nn.Module):
         use_cls: bool = True,
         abs_timescales=None,
         spectral: dict | None = None,
+        mix: dict | None = None,
         target_channels: int | None = None,
         ema: float = 0.996,
         ema_end: float = 1.0,
@@ -212,7 +213,7 @@ class TokenJEPA(nn.Module):
             raise ValueError(f"the JEPA head outputs the encoder width {d}, not {target_channels}")
         self.context = RoMAEForPreTraining(decoder=decoder, mask_ratio=mask_ratio, target_channels=d, encoder=encoder, n_channels=n_channels,
                                            n_axes=n_axes, rope=rope, use_cls=use_cls, abs_timescales=abs_timescales, spectral=spectral,
-                                           attn_pool=attn_pool, phase_rope=phase_rope, phase_freq=phase_freq)  # fmt: skip
+                                           attn_pool=attn_pool, phase_rope=phase_rope, phase_freq=phase_freq, **({"mix": mix} if mix else {}))  # fmt: skip
         # the predictor's rotary encoding gets the phase at the context encoder's own frequency as one more axis
         # (0 = off); the spectral layer's estimate, never the catalogue period
         self.phase_rope, self.phase_freq = int(phase_rope), str(phase_freq)
@@ -339,6 +340,14 @@ class TokenJEPA(nn.Module):
         # rule: the target of a hidden group is the encoder on that group alone; a single point is the group of
         # one. The prediction loss sends no gradient into the chunk targets; SIGReg reads them with their gradient.
         self.target_chunk = bool(target_chunk)
+        # the kernel mix of the input layer (``mix``, see src.model.KernelMix): the target of a hidden point is then
+        # the mix over the hidden points of the view that predicts it (:meth:`mixed_target`). Only with the tied
+        # target that reads the input layer; not together with the chunk targets.
+        if mix and not (target_tied and target_input == "embed" and no_ema):
+            raise ValueError("the kernel mix needs the no-EMA form with the tied target and target_input='embed'")
+        if mix and target_chunk:
+            raise ValueError("the kernel mix and target_chunk are two answers to the same question: pick one")
+        self._last_stats = None  # the mean and variance the last tied_target call scaled with (training)
         if self.target_chunk and not (self.target_tied and self.target_input == "embed" and self.no_ema):
             raise ValueError("target_chunk needs the no-EMA form with the tied target and target_input='embed'")
         # pred_norm (tied target): how the prediction error of a window is scaled before the windows are averaged.
@@ -547,6 +556,23 @@ class TokenJEPA(nn.Module):
         with torch.autocast(values.device.type, enabled=False):
             return self._standardise(self.tied(values.float()).float(), pad)
 
+    def mixed_target(self, values: torch.Tensor, positions: torch.Tensor, group: torch.Tensor, stats=None) -> torch.Tensor:
+        """The target of every point of ``group`` with the kernel mix: the input layer on the magnitude alone,
+        mixed over the points of ``group`` only (``group [b, n]``, True = a hidden point of this view), then the
+        shared projection head. No point outside the group is in it. It is scaled with the mean and variance of
+        the plain point targets: ``stats = (mean, var)``, by default the running statistics. So with the gate at
+        0 it is the tied target, and a mix that shrinks the targets shows as a spread below 1."""
+        with torch.autocast(values.device.type, enabled=False):
+            v = torch.zeros_like(values, dtype=torch.float32)
+            v[..., 0] = values[..., 0].float()
+            t = self.proj(self.context.mix(self.context.projection(v), positions, ~group)).float()
+            if not self.target_norm:
+                return t
+            mean, var = stats if stats is not None else (self.tied_mean, self.tied_var)
+            if self.target_eps == 1e-8:
+                return (t - mean) / (var + 1e-8).sqrt()
+            return ((t.double() - mean.double()) / (var.double() + self.target_eps).sqrt()).float()
+
     def _standardise(self, t: torch.Tensor, pad: torch.Tensor | None) -> torch.Tensor:
         """``target_norm``: ``t [..., proj_dim]`` to mean 0 and spread 1 per dimension (see :meth:`tied_target`).
         Unchanged without the option."""
@@ -563,6 +589,7 @@ class TokenJEPA(nn.Module):
                         self.tied_var.lerp_(var.detach(), 0.01)
             else:
                 mean, var = self.tied_mean, self.tied_var
+            self._last_stats = (mean, var)
             if self.target_eps == 1e-8:
                 return (t - mean) / (var + 1e-8).sqrt()
             return ((t.double() - mean.double()) / (var.double() + self.target_eps).sqrt()).float()
@@ -623,11 +650,13 @@ class TokenJEPA(nn.Module):
         # the targets: the EMA encoder's token latents of the whole window at the hidden positions
         # (tied target: the tied network on the hidden points' own values; no encoder output)
         with torch.no_grad():
-            if self.target_tied:
+            if self.target_tied and enc.mix is not None:  # the hidden points mixed with each other only
+                target = self.mixed_target(split(values, mask), split(pos_t, mask).transpose(1, 2), ~split(pad_mask, mask))
+            elif self.target_tied:
                 target = self.tied_target(split(values, mask))
             else:
                 tg = self.context if self.no_ema else self.target
-                xf = tg.embed(values, positions)
+                xf = tg.embed(values, positions, pad_mask)
                 xf, pf, pdf = tg.add_cls(xf, positions, pad_mask)
                 xf = tg.run_transformer(xf, pf, pdf, values)
                 toks = xf[:, 1:] if tg.use_cls else xf
@@ -642,7 +671,7 @@ class TokenJEPA(nn.Module):
         m_pos, m_pad = split(pos_t, mask).transpose(1, 2), split(pad_mask, mask)
         v_pos, v_pad = split(pos_t, ~mask).transpose(1, 2), split(pad_mask, ~mask)
         v_values = split(values, ~mask)
-        x = enc.embed(v_values, v_pos)
+        x = enc.embed(v_values, v_pos, v_pad)
         x, v_pos, v_pad = enc.add_cls(x, v_pos, v_pad)
         x = enc.run_transformer(x, v_pos, v_pad, v_values)
         enc_tokens = x
@@ -751,7 +780,7 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
         kk = kv.reshape(m * b, n)
         order, vpad = pack(kk)
         vals, pos = take((values if vals_in is None else vals_in).repeat(m, 1, 1), positions.repeat(m, 1, 1), order)
-        x = enc.embed(vals, pos)
+        x = enc.embed(vals, pos, vpad)
         x, pos_c, pad_c = enc.add_cls(x, pos, vpad)
         x = enc.run_transformer(x, pos_c, pad_c, vals)
         return x, pos_c, pad_c, order, vpad
@@ -784,10 +813,19 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
     tok_g = xg[:, 1:] if enc.use_cls else xg
     tok_l = xl[:, 1:] if enc.use_cls else xl
     tied = model.target_tied
+    mixk = enc.mix is not None
     if tied:
         # targets in the window layout: the tied network on every point's own values
         T = model.tied_target(values, pad)  # [b, n, D]
         D = T.shape[-1]
+        if mixk:
+            # the kernel mix: the target of a (local view, hidden point) pair is the mix over the points this view
+            # did NOT keep, scaled with the mean and variance of the point targets above. No kept point is in it.
+            if predict != "local" or model.pred_norm == "window" or model.sig_group == "window":
+                raise ValueError("the kernel mix needs predict='local', and neither pred_norm nor sig_group 'window'")
+            hid_m = (~pad)[None] & ~keeps[n_glob:V]  # [n_loc, b, n]: the points each local view did not keep
+            Tm = model.mixed_target(values.repeat(n_loc, 1, 1), positions.repeat(n_loc, 1, 1), hid_m.reshape(n_loc * b, n),
+                                    model._last_stats).view(n_loc, b, n, D)
         has_t = keeps[:n_glob].any(0)  # the points in at least one global view, as without the option
         if chunk:
             # The chunk of a local view: the real points outside its stretch. A chunk of fewer than CHUNK_MIN points
@@ -848,6 +886,9 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
             Tcq = Tc.gather(2, qo[None, ..., None].expand(n_pred, -1, -1, D))
             Tpred = torch.where(in_c[..., None], Tcq.detach(), Tq[None])
             z_all = torch.cat([z_all, zc[c_real]])  # SIGReg: the tied and the chunk targets, one pool
+        if mixk:
+            Tpred = Tm.gather(2, qo[None, ..., None].expand(n_pred, -1, -1, D))
+            z_all = torch.cat([z_all, Tm[hid_m]])  # SIGReg: the point targets and the mixed targets, one pool
         if model.target_stop:  # the prediction loss reads the targets without their gradient (SIGReg keeps it)
             Tpred = Tpred.detach()
         with torch.autocast(pred.device.type, enabled=False):
@@ -912,6 +953,17 @@ def forward_views(model: TokenJEPA, values, positions, pad, periods=None, n_glob
                     stats["chunk_band_r2"] = read_within(Tc[0], positions[:, 1].float(), no_c)
             if model.pred_norm == "window":  # 1 - the loss: the mean share of a window's variation that is predicted
                 stats["pred_r2_window"] = 1.0 - float(l_pred)
+            if mixk:
+                # the learned numbers of the mix, and what it did to the targets: their spread (1 = as the point
+                # targets), how far they moved from the point targets, whether they still differ from point to
+                # point inside a window (0 = one code per window), and what a straight-line read of them gives
+                no_m = pad | ~hid_m[0]
+                stats.update({f"mix_{k}": v for k, v in enc.mix.numbers().items()})
+                stats.update(mix_std=float(Tm[hid_m].std(0).mean()), mix_shift=float(((Tm - T[None]) ** 2).mean(-1)[hid_m].mean()),
+                             mix_within=within_share(Tm[0], no_m), mix_mag_r2=read_within(Tm[0], values[..., 0], no_m),
+                             mix_time_r2=read_within(Tm[0], t_days, no_m))
+                if positions.shape[1] > 1:
+                    stats["mix_band_r2"] = read_within(Tm[0], positions[:, 1].float(), no_m)
         stats.update({f"period_{k}_global": v for k, v in hits(f_g).items()})
         stats.update({f"period_{k}_local": v for k, v in hits(f_l).items()})
     star = None
