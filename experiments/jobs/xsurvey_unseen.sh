@@ -30,6 +30,11 @@
 #      S -> U    only stars in SAME  \  the same-star pair: the same stars, once seen through U and once
 #      S -> SAME only stars in U     /  through the seen survey SAME
 #      U -> U    only stars in SAME
+#      S -> U    with --align centre, spread, rotation   the strict readout after the latents of U are moved
+#                                    with U's own train stars and no labels (see card_xsurvey). The rotation
+#                                    uses the train stars that U and SAME both have; it needs at least as
+#                                    many of them as the latent is wide, so it fails in a MAX_ROWS smoke run.
+#    A card whose JSON exists is skipped (FORCE=1 makes it again), so the job can be submitted again.
 #
 # Settings (environment):
 #   DATA      the folder with ZTFxPC, ASASSNxPC, ... (default: the shared new-split folder on Delta AI)
@@ -66,15 +71,19 @@ for r in "$@"; do
     for s in $SEEN $UNSEEN; do
         [ -f "$(cache $s)" ] || python -m experiments.eval.encode --ckpt "$ck" --data "$DATA/${s}xPC" --surveys all $ROWS --out "$(cache $s)" ${ENC_ARGS:-} || st=$?
     done
-    # 2. the cards. card FIT SCORE [ONLY]: FIT is one survey or "A+B"; ONLY: score only the stars that survey also has.
+    # 2. the cards. card FIT SCORE [ONLY] [ALIGN]: FIT is one survey or "A+B"; ONLY: score only the stars that
+    #    survey also has ("" for all); ALIGN: the --align kind.
     card() {
-        local fits="" f pair=$SAME only="" tag=""
+        local fits="" f pair=$SAME only="" tag="" al=${4:-none}
         for f in ${1//+/ }; do fits="$fits $(cache $f)"; done
         [ "$2" = "$SAME" ] && pair=${3:-}
         [ -n "${3:-}" ] && { only="--test-ids-from $(cache $3)"; tag="_same_$3"; }
+        [ "$al" != none ] && tag="${tag}_align_$al"
+        local nm="${name}${TAG}_${1}_to_${2}${tag}"
+        if [ -f "$OUT/$nm.json" ] && [ "${FORCE:-0}" != 1 ]; then echo "$OUT/$nm.json exists: skipped"; return 0; fi
         python -m experiments.eval.card_xsurvey --fit $fits --score "$(cache $2)" --score-split validation \
-            ${pair:+--pair-cache "$(cache $pair)"} $only --out "$OUT" \
-            --name "${name}${TAG}_${1}_to_${2}${tag}" --epochs "$EPOCHS" ${CARD_ARGS:-} || st=$?
+            ${pair:+--pair-cache "$(cache $pair)"} $only --align "$al" --out "$OUT" \
+            --name "$nm" --epochs "$EPOCHS" ${CARD_ARGS:-} || st=$?
     }
     for s in $SEEN; do card "$S" "$s"; done
     for u in $UNSEEN; do
@@ -83,6 +92,7 @@ for r in "$@"; do
         card "$S" "$u" "$SAME"
         card "$S" "$SAME" "$u"
         card "$u" "$u" "$SAME"
+        for al in centre spread rotation; do card "$S" "$u" "" "$al"; done
     done
 done
 echo "exit $st"

@@ -47,6 +47,18 @@ The result goes to ``experiments/results/xsurvey/NAME.json``.
 split too. The validation stars of the fit caches are then not used: the epoch is picked on a fixed tenth of
 the fit train stars (by the Gaia id, so all rows of a star are on one side), and the probe is fitted on the
 rest. In the output the scored stars keep the key ``test``; ``score_split`` says which split they are.
+
+``--align`` moves the latents of the score survey before the probe reads them. It uses the TRAIN stars of the
+score cache, without their labels (so the score cache needs a train split):
+
+- ``none`` (default): the score latents are standardised with the mean and scatter of the fit stars, as before.
+- ``centre``: the mean of the score survey's own train windows is subtracted, then the fit scatter divides.
+- ``spread``: the score survey's own mean and its own scatter.
+- ``rotation``: ``spread``, then a rotation (orthogonal Procrustes) fitted on the train stars that the score
+  survey and the pair survey both have (``--pair-cache`` / ``--pair-fit``; matched by Gaia id). This row uses
+  the cross-match of N stars: it is not label-free in that sense. N is in the output (``align.n_matched``).
+
+With ``--align`` and a pair cache, the retrieval block gets a third kind, ``aligned``.
 """
 from __future__ import annotations
 
@@ -216,6 +228,38 @@ def find_train(given, own: dict, fits: list[dict]):
     return None
 
 
+def make_align(args, score, pair, fits, mu, sd, test_ids):
+    """The move of ``--align``. ``mu`` and ``sd``: the mean and scatter of the fit train windows. Returns a
+    function on numpy vectors of the score survey (window latents or star means) and a dict for the output."""
+    tr = star_table(score, "train")
+    z = score["z"].float()[np.concatenate([np.asarray(r) for r in tr["rows"]])]
+    mu_s = z.mean(0).numpy()
+    sd_s = sd.numpy() if args.align == "centre" else (z.std(0) + 1e-6).numpy()
+    info = dict(kind=args.align, n_train_stars=int(len(tr["ids"])))
+    rot = None
+    if args.align == "rotation":
+        pfit = find_train(args.pair_fit, pair, fits) if pair is not None else None
+        if pfit is None:
+            raise SystemExit("--align rotation needs --pair-cache (or --pair-fit): the cache with the train stars of the pair survey")
+        tb = star_table(pfit, "train")
+        ja, jb = match(tr["ids"], tb["ids"])
+        ok = np.array([i not in test_ids for i in tr["ids"][ja]], dtype=bool)
+        ja, jb = ja[ok], jb[ok]
+        if len(ja) < z.shape[1]:
+            raise SystemExit(f"--align rotation: only {len(ja)} train stars are in both surveys, fewer than the latent width {z.shape[1]}")
+        A = (tr["mean"][ja].astype(np.float64) - mu_s) / sd_s
+        B = (tb["mean"][jb].astype(np.float64) - mu.numpy()) / sd.numpy()
+        u, _, vt = np.linalg.svd(A.T @ B)
+        rot = u @ vt
+        info.update(n_matched=int(len(ja)), pair_fit=pfit["path"], fit_error_before=float(np.mean((A - B) ** 2)), fit_error_after=float(np.mean((A @ rot - B) ** 2)))
+
+    def move(x):
+        out = (np.asarray(x, dtype=np.float32) - mu_s) / sd_s
+        return (out @ rot.astype(np.float32)) if rot is not None else out
+
+    return move, info
+
+
 # ---------------------------------------------------------------------------------------------- main
 
 
@@ -231,6 +275,8 @@ def parse_args(argv=None):
     p.add_argument("--tasks", nargs="+", default=["class", "logp"], choices=["class", "logp"])
     p.add_argument("--score-split", default="test", choices=["test", "validation"],
                    help="the split of the score cache that is scored. validation: the test stars stay untouched, and the epoch is picked on a tenth of the fit train stars")
+    p.add_argument("--align", default="none", choices=["none", "centre", "spread", "rotation"],
+                   help="move the score latents with the score survey's own train stars before the probe (see the text above)")
     p.add_argument("--name", default=None, help="name of the JSON file (default: RUN_FIT_to_SCORE)")
     p.add_argument("--out", default="experiments/results/xsurvey", help="folder of the JSON file")
     card_class.add_probe_args(p)
@@ -309,6 +355,7 @@ def run(args) -> dict:
 
     # ---- 1 and 2: the class probe and the log-period probe
     tasks = [t for t in args.tasks if min(n_task[t].values()) > 0 and (t != "class" or labels)]
+    aligned = None  # with --align: a function that moves score-survey vectors [n, D] (numpy) into the fit frame
     for t in args.tasks:
         if t not in tasks:
             print(f"[{name}] the {t} probe is skipped: a split has no star for it ({n_task[t]})", flush=True)
@@ -319,6 +366,10 @@ def run(args) -> dict:
         Z = {"train": (zfit - mu) / sd, "test": (score["z"].float() - mu) / sd}
         Z["validation"] = Z["train"]
         del zfit
+        if args.align != "none":
+            aligned, results["align"] = make_align(args, score, pair, fits, mu, sd, test_ids)
+            Z["test"] = torch.from_numpy(aligned(score["z"].float().numpy())).float()
+            print(f"[{name}] align {args.align}: {results['align']}", flush=True)
         for task in tasks:
             res = card_class.star_probe(task, tabs, Z, labels, args, dev, t0)
             results[task] = {key.split("/", 1)[1]: val for key, val in res.items()}
@@ -335,7 +386,10 @@ def run(args) -> dict:
             a, b = tabs["test"]["mean"][ia], ptest["mean"][ib]
             results["retrieval"] = r = retrieval_both(a, b, fit_mu, fit_sd)
             r.update(score_survey=survey_name(score), pair_survey=survey_name(pair), score_test_stars=int(len(tabs["test"]["ids"])), pair_test_stars=int(len(ptest["ids"])))
-            for kind in ("raw", "standardised"):
+            if aligned is not None:
+                x, y = aligned(a), (b - mu.numpy()) / sd.numpy()
+                r["aligned"] = dict(score_to_pair=retrieval(x, y), pair_to_score=retrieval(y, x))
+            for kind in [k for k in ("raw", "standardised", "aligned") if k in r]:
                 for way, q, g in (("score_to_pair", survey_name(score), survey_name(pair)), ("pair_to_score", survey_name(pair), survey_name(score))):
                     v = r[kind][way]
                     print(f"[{name}] retrieval ({kind}) {q} -> {g}: top-1 {v['top1']:.4f}  top-5 {v['top5']:.4f}  median rank {v['median_rank']:.0f}  of {r['n']} stars", flush=True)
