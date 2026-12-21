@@ -1,0 +1,12 @@
+# enc_ln4pact_s02_p2d6: enc_ln4pact_s02_p2 (the fixed recipe) with a predictor 6 layers deep (the recipe: 2).
+# The only difference from enc_ln4pact_s02_p2. Width and heads of the predictor stay (192 wide, 3 heads).
+# A side experiment: is the predictor too small for the task. The encoder is the same, so a gain in the
+# cards comes from better training, not from a larger model at test time (the predictor is not used there).
+# Watch in the log: lejepa_pred_r2 (should rise above the 2-layer run) and fold_wrong (should stay near 0).
+# A stronger predictor can also make the encoder lazy: judge on the cards, not on pred_r2.
+# Judge on ZTF next to enc_ln4pact_s02_p2_ztf (107,200 steps): class and period on validation, the forecast cards.
+# If it becomes the default, the decoder of the baselines (bl_mae2, bl_romae2) must get the same depth.
+extends = "enc_ln4pact_s02_p2.toml"
+
+[model]
+dec_depth = 6
