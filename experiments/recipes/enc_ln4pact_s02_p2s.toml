@@ -1,0 +1,34 @@
+# enc_ln4pact_s02_p2s: enc_ln4pact_s02_p2 (the fixed recipe) with a loss on the encoder's own output:
+# the summary loss on the four views the recipe has (2 global, 2 local); no thin views.
+# A side experiment. Why: in the fixed recipe no loss acts on the encoder's output. The encoder's main layers
+# learn only through the predictor, and the feature we read out (the mean of the encoder's outputs) is never
+# trained directly. LeJEPA and LeWorldModel do put their loss on the encoder's output.
+# What is added (experiments.star, the LeJEPA term at the level of a view):
+# - The summary of a view is the mean of the encoder's outputs over the view's points. It is the vector the
+#   class and period readouts use.
+# - A projector (512, 512, 128) maps it. It is thrown away after training.
+# - Pull: every view's projection is pulled to the mean projection of the two global views of the same window.
+# - SIGReg keeps the projections Gaussian over the stars of the batch (1,024 slices).
+# - loss = the loss of enc_ln4pact_s02_p2 + star_weight x (pull + star_lambda x SIGReg).
+# - No cut gradient and no second network. The gradient goes into the encoder (and the projector). The
+#   predictor and the projection head of the targets get none of it. The encoder's input layer is also the
+#   first layer of the targets, so the targets can move with it: watch fold_wrong.
+# Weights: star_weight 1.0 and star_lambda 0.02, the values of enc_ls1 and enc_lts1. This SIGReg is scaled by the
+# batch size (the reference code), so 0.02 here is not the 0.05 of the SIGReg on the targets.
+# A view never holds fewer than 8 points (experiments.views.make_views).
+# enc_ln4pact_s02_p2s and enc_ln4pact_s02_p2s9 differ only in the thin views: p2s shows what the loss gives,
+# p2s9 what the 90 % hiding adds.
+# Earlier tests of this term (old split, older models): enc_ls1, enc_le2, enc_lts1: no gain in class.
+# Watch in the log: star_inv (falls), star_z_std (stays near 1: no collapse), lejepa_pred_r2 and fold_wrong
+# (as in the run without the term).
+# The risk: the views of one window share the survey, the noise and the times, so the summaries can agree
+# on those and not on the star.
+# Judge on ZTF next to enc_ln4pact_s02_p2_ztf (107,200 steps): class and period on validation; the forecast
+# cards must not fall (the pull may cost detail of single points); retrieval of the same star across surveys.
+extends = "enc_ln4pact_s02_p2.toml"
+
+[star]
+star_weight = 1.0
+star_lambda = 0.02
+star_proj = [512, 512, 128]
+star_pool = "mean"
