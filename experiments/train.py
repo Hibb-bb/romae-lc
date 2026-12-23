@@ -126,7 +126,8 @@ VIEW_OPTION_DEFAULTS = dict(view_keep_global=None, views_predict="all", views_th
 TARGET_OPTION_DEFAULTS = dict(target_tied=False, target_input="values", target_norm=False, target_err="log", sig_group="batch", pred_hidden=False, target_alone=False, target_stop=False, target_chunk=False, mix_kernel=False, pred_norm="none", pred_cond="none",
                               freeze_encoder=False, pred_fresh=False, target_eps=1e-8)
 #: The same for how the training stars are drawn: a checkpoint from before these flags resumes with them off.
-DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None, class_balance=0.0, supervised=False)
+DRAW_OPTION_DEFAULTS = dict(period_balance=0.0, extra_data=None, extra_share=0.25, windows=None, class_balance=0.0, supervised=False,
+                            init_from=None, label_share=1.0)
 
 
 def check_resumable(ckpt: dict) -> None:
@@ -311,6 +312,11 @@ def add_train_args(parser) -> None:
     g.add_argument("--supervised", action="store_true", help="the supervised baseline: the encoder is trained with the class labels. "
                    "A linear head on the window's state (the same state every evaluation reads) and a cross-entropy loss on the whole "
                    "window; nothing is hidden and nothing is rebuilt. Not with --jepa. The head is saved in the checkpoint as cls_head")
+    g.add_argument("--init-from", default=None, metavar="CKPT", help="fine-tuning (with --supervised): the model of this checkpoint (ours or a masked "
+                   "autoencoder) is built and its weights are loaded, with its time ladder and its token statistics; the optimizer, the schedule "
+                   "and the step count start new. The whole encoder is then trained with the class labels through the linear head of --supervised")
+    g.add_argument("--label-share", type=float, default=1.0, help="with --supervised: train on this share of the training stars only (a seeded "
+                   "draw per class, at least one star of every class). 1 = every star")
     g.add_argument("--probe-val", type=int, default=2000)
     g.add_argument("--val-objects", type=int, default=1000, help="for the val loss")
     g.add_argument("--shuffle-objects", type=int, default=512)
@@ -354,8 +360,12 @@ def read_flags(argv=None) -> tuple[argparse.Namespace, dict | None, Callable]:
         parser.error("--target-norm needs --target-tied or --target-alone")
     if args.class_balance > 1 and args.period_balance > 1:
         parser.error("--class-balance and --period-balance cannot both be on")
-    if args.supervised and (args.jepa or args.spectral_aux > 0 or args.extra_data):
+    if args.supervised and not args.init_from and (args.jepa or args.spectral_aux > 0 or args.extra_data):
         parser.error("--supervised: not with --jepa, --spectral-aux or --extra-data (the class labels are its only target)")
+    if args.init_from and (not args.supervised or args.extra_data):
+        parser.error("--init-from needs --supervised and no --extra-data (fine-tuning: the class labels are the only target)")
+    if not 0 < args.label_share <= 1 or (args.label_share < 1 and not args.supervised):
+        parser.error("--label-share: a share in (0, 1], and only with --supervised")
     if args.sig_group != "batch" and not (args.jepa and args.jepa_no_ema):
         parser.error("--sig-group window needs --jepa --jepa-no-ema")
     if args.pred_norm != "none" and not args.target_tied:
@@ -545,6 +555,34 @@ def build_model(args, ckpt, spec: TokenSpec, ladder: Ladder, fail: Callable) -> 
     if args.phase_rope and not args.spectral:
         fail("--phase-rope needs --spectral")
     return model
+
+
+#: Flags that may differ between a fine-tuning run and the run of --init-from without a note in the log.
+INIT_FREE = frozenset({"out", "recipe", "supervised", "init_from", "label_share", "steps", "lr", "warmup", "wd", "clip", "seed", "no_resume",
+                       "time_budget", "wandb", "workers", "prefetch", "pin_memory", "persistent_workers", "eval_every", "save_every"})
+
+
+def load_init(args) -> dict:
+    """The checkpoint of ``--init-from``. Flags of this run that differ from the flags it was trained with are
+    printed (the model is the checkpoint's; the windows and the data are this run's, so they should agree)."""
+    init = torch.load(resolve_old_path(args.init_from), map_location="cpu", weights_only=False)
+    check_resumable(init)
+    saved, now = init["args"], vars(args)
+    diff = [f"{k}: {saved[k]!r} -> {now[k]!r}" for k in sorted(saved) if k in now and k not in INIT_FREE and saved[k] != now[k]]
+    print(f"fine-tuning from {args.init_from} (step {init.get('step')}, {'ours' if init.get('kind') == 'jepa' else 'masked autoencoder'})"
+          + ("; flags that differ from its run: " + "; ".join(diff) if diff else "; every model and data flag agrees with its run"), flush=True)
+    return init
+
+
+def label_subset(records: list, share: float, seed: int) -> list:
+    """``--label-share``: a seeded draw of ``share`` of the records of every class (at least one each), order kept."""
+    rng = np.random.default_rng(seed)
+    labels = np.asarray([int(r.label) for r in records])
+    keep = []
+    for c in np.unique(labels):
+        idx = np.flatnonzero(labels == c)
+        keep.append(rng.choice(idx, max(1, int(round(share * len(idx)))), replace=False))
+    return [records[i] for i in np.sort(np.concatenate(keep))]
 
 
 def check_spectral_aux(args, spec: TokenSpec, fail: Callable) -> None:
@@ -988,13 +1026,19 @@ def main(argv=None):
 
     # data
     data = load_data(args)
+    if args.label_share < 1:
+        n_all = len(data["train"])
+        data.splits["train"] = label_subset(data["train"], args.label_share, args.seed)
+        print(f"--label-share {args.label_share:g}: {len(data['train'])} of {n_all} training stars are used")
     train, val = data["train"], data["validation"]
     print(
         f"{len(train)} train / {len(val)} val records, {len(data.classes)} classes, "
         f"loaded in {time.time() - t_start:.0f}s"
     )
     cfg = frame_config(args)
-    ladder, spec = build_tokens(args, ckpt, data, out)
+    # fine-tuning: a new run starts from the model, the ladder and the token statistics of --init-from (a resume reads last.pt as always)
+    init = load_init(args) if (args.init_from and ckpt is None) else None
+    ladder, spec = build_tokens(args, ckpt if ckpt is not None else init, data, out)
     dump_json(vars(args), out / "args.json")
     days = ladder.flat
     print(
@@ -1010,7 +1054,10 @@ def main(argv=None):
     )
 
     # model
-    model = build_model(args, ckpt, spec, ladder, fail).to(dev)
+    model = build_model(args, ckpt if ckpt is not None else init, spec, ladder, fail)
+    if init is not None:
+        model.load_state_dict(init["state_dict"])
+    model = model.to(dev)
     sizes = dict(
         params_encoder=n_params(model.transformer) + n_params(model.projection),
         params_total=n_params(model),
@@ -1022,7 +1069,7 @@ def main(argv=None):
     )
     cls_head = None
     if args.supervised:  # the class head is not part of the model: a checkpoint loads like any masked autoencoder
-        if isinstance(model, TokenJEPA):
+        if isinstance(model, TokenJEPA) and not args.init_from:
             fail("--supervised: not with a JEPA checkpoint")
         cls_head = torch.nn.Linear(model.embed_dim, len(data.classes)).to(dev)
         if ckpt is not None:
