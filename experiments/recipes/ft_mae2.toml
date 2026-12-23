@@ -1,0 +1,13 @@
+# ft_mae2.toml: fine-tuning of the baseline bl_mae2 (docs/PLAN.md, "The fine-tuned row"). The model of
+# --init-from (a finished run of bl_mae2) is trained on with the class labels: the whole encoder, through a
+# linear head on the window's state and a cross-entropy loss, as in bl_sup2. So against bl_sup2 the only
+# difference is the start: pretrained weights, not new ones. The windows, the scaling and the data flags are
+# those of bl_mae2. Run:
+#   python -m experiments.train --recipe experiments/recipes/ft_mae2.toml --init-from RUN/mae.pt --data ... --out ...
+# Fewer labels: --label-share 0.01 / 0.1. Steps and lr are first values: choose them on validation stars.
+extends = "bl_mae2.toml"
+steps = 30000
+[train]
+supervised = true
+lr = 3e-5
+warmup = 0.05
