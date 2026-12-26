@@ -86,3 +86,31 @@ def test_init_from_needs_supervised(tmp_path):
         train.main(["--recipe", str(tm.RECIPES / "enc_ln4pact_s02_p2.toml")] + toy_args() + ["--init-from", "x.pt", "--out", str(tmp_path)])
     with pytest.raises(SystemExit):
         train.main(["--recipe", str(tm.RECIPES / "enc_ln4pact_s02_p2.toml")] + toy_args() + ["--label-share", "0.5", "--out", str(tmp_path)])
+
+
+def test_head_score_reads_the_trained_head(tmp_path):
+    from experiments.eval import head_score, test_card
+
+    pre, out, common = run_pair(tmp_path, "enc_ln4pact_s02_p2", "ft_enc2")
+    train.main(common + ["--steps", "20"])
+    lat, lat_test = test_card.make_latents(out / "mae.pt", 0)
+    res = head_score.main(["--ckpt", str(out / "mae.pt"), "--out", str(tmp_path / "head.json")])
+    for split in ("validation", "test"):
+        assert res[split]["n_stars"] > 0 and 0.0 <= res[split]["logits"]["macro_f1"] <= 1.0
+    # one star by hand: the head on the cached windows of the first scored validation star
+    ck = torch.load(out / "mae.pt", map_location="cpu", weights_only=False)
+    cache = torch.load(lat, map_location="cpu", weights_only=False)
+    from experiments.eval.common_eval import star_tables
+
+    _, _, tabs = star_tables(lat, lat_test)
+    rows = torch.as_tensor(np.asarray(tabs["validation"]["rows"][0]))
+    by_hand = (cache["z"][rows].float() @ ck["cls_head"]["weight"].T + ck["cls_head"]["bias"]).mean(0)
+    got = head_score.star_outputs(cache["z"], [tabs["validation"]["rows"][0]], ck["cls_head"]["weight"].float(), ck["cls_head"]["bias"].float())
+    assert np.allclose(got["logits"][0], by_hand.detach().numpy(), atol=1e-5)
+    # the caches of another run are refused
+    import pytest
+
+    with pytest.raises(SystemExit):
+        head_score.run(str(pre / "mae.pt"), lat, lat_test)  # no class head
+    empty = head_score.star_outputs(cache["z"], [[]], ck["cls_head"]["weight"].float(), ck["cls_head"]["bias"].float())
+    assert np.isinf(empty["logits"]).all() and (empty["probs"] == 0).all()
