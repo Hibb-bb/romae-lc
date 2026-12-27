@@ -107,6 +107,11 @@ def test_head_score_reads_the_trained_head(tmp_path):
     by_hand = (cache["z"][rows].float() @ ck["cls_head"]["weight"].T + ck["cls_head"]["bias"]).mean(0)
     got = head_score.star_outputs(cache["z"], [tabs["validation"]["rows"][0]], ck["cls_head"]["weight"].float(), ck["cls_head"]["bias"].float())
     assert np.allclose(got["logits"][0], by_hand.detach().numpy(), atol=1e-5)
+    # the correction for class balance: the log share of the train stars is taken off every output
+    sh = head_score.log_shares(tabs["train"]["fine"], list(ck["classes"]))
+    assert abs(float(sh.exp().sum()) - 1) < 1e-5 and "probs_bal" in res["test"] and "logits_bal" in res["validation"]
+    bal = head_score.star_outputs(cache["z"], [tabs["validation"]["rows"][0]], ck["cls_head"]["weight"].float(), ck["cls_head"]["bias"].float() - sh)
+    assert np.allclose(bal["logits"][0], (by_hand - sh).detach().numpy(), atol=1e-5)
     # the caches of another run are refused
     import pytest
 
