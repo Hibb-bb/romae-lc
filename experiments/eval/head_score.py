@@ -9,7 +9,11 @@ applies the head to the two caches of the run (``experiments.eval.encode``; the 
   probabilities (``probs``); both are reported;
 - the classes and the stars are those of the class card (the train classes without the anomaly classes),
   and the score is macro F1 and accuracy on validation and on test stars. Nothing is fitted here, so the
-  labels the model saw are exactly those of its training run (``--label-share`` included).
+  labels the model saw are exactly those of its training run (``--label-share`` included);
+- the head is trained with plain cross-entropy, which favours the common classes, while macro F1 counts every
+  class the same. So each score is also given after the correction for class balance (``logits_bal``,
+  ``probs_bal``): the log of a class's share of the train stars is taken off its output in every window.
+  Nothing is fitted for it; the shares are counted on the train labels.
 
     python -m experiments.eval.head_score --ckpt experiments/runs/ft_enc2_zac/mae.pt
     -> experiments/results/head_score/ft_enc2_zac.json
@@ -26,6 +30,13 @@ import torch
 from experiments.data import ANOMALY_CLASSES
 from experiments.eval.card_class import scores
 from experiments.eval.common_eval import git_commit, star_tables, write_json
+
+
+def log_shares(train_fine, classes: list) -> torch.Tensor:
+    """The log of every head class's share of the train stars (a class without a train star counts as one star)."""
+    fine = np.asarray(train_fine)
+    n = torch.tensor([max(1, int((fine == c).sum())) for c in classes], dtype=torch.float32)
+    return (n / n.sum()).log()
 
 
 def star_outputs(z: torch.Tensor, rows: list, weight: torch.Tensor, bias: torch.Tensor) -> dict[str, np.ndarray]:
@@ -62,18 +73,22 @@ def run(ckpt: str, latents: str | None = None, test_latents: str | None = None) 
         raise SystemExit(f"the head has no output for the classes {missing}")
     cols = [classes.index(c) for c in labels]  # the head's outputs for the card's classes, in the card's order
     lab = {c: i for i, c in enumerate(labels)}
+    shares = log_shares(tabs["train"]["fine"], classes)
     result = dict(ckpt=str(ckpt), step=step, commit=git_commit(), classes=labels, label_share=args.get("label_share", 1.0),
                   init_from=args.get("init_from"), latents=lat, test_latents=lat_test)
     for split, c in (("validation", cache), ("test", tcache)):
         t = tabs[split]
         keep = np.flatnonzero(np.isin(t["fine"], labels))
         y = np.array([lab[c_] for c_ in t["fine"][keep]])
-        out = star_outputs(c["z"], [t["rows"][i] for i in keep], weight, bias)
+        srows = [t["rows"][i] for i in keep]
+        out = star_outputs(c["z"], srows, weight, bias)
+        out.update({f"{k}_bal": v for k, v in star_outputs(c["z"], srows, weight, bias - shares).items()})
         result[split] = dict(n_stars=int(len(keep)), n_without_window=int(sum(len(t["rows"][i]) == 0 for i in keep)),
                              **{k: scores("class", torch.as_tensor(v[:, cols]), y, labels) for k, v in out.items()})
         print(f"[head] {split}: {len(keep)} stars | mean of outputs: macro F1 {result[split]['logits']['macro_f1']:.4f} acc "
               f"{result[split]['logits']['acc']:.4f} | mean of probabilities: macro F1 {result[split]['probs']['macro_f1']:.4f} "
-              f"acc {result[split]['probs']['acc']:.4f}", flush=True)
+              f"acc {result[split]['probs']['acc']:.4f} | corrected for class balance: macro F1 "
+              f"{result[split]['logits_bal']['macro_f1']:.4f} / {result[split]['probs_bal']['macro_f1']:.4f}", flush=True)
     return result
 
 
