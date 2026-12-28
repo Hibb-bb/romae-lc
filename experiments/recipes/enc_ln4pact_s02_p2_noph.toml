@@ -1,0 +1,8 @@
+# enc_ln4pact_s02_p2_noph: enc_ln4pact_s02_p2 (the fixed recipe) without the phase encoding of the predictor
+# (phase_rope = 0). The only difference. The row "no phase encoding" of the design table of the paper:
+# the predictor then knows the time and the band of a hidden point, not its phase at the encoder's own period.
+# Test bed: new-split ZTF, --steps 107200, against enc_ln4pact_s02_p2_ztf (class, period, the three forecast cards).
+extends = "enc_ln4pact_s02_p2.toml"
+
+[jepa]
+phase_rope = 0
