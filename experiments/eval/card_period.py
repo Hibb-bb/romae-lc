@@ -14,6 +14,9 @@ The catalogue period is only the target here. The encoder never sees it.
 
     python -m experiments.eval.card_period --ckpts experiments/runs/R/mae.pt --n 100000 --out peak.json
     python -m experiments.eval.card_period --latents L.pt --test-latents L_test.pt --out logp.json
+
+The peak on a survey the encoder never saw (one data folder per survey): ``--data D/ATLASxPC --surveys all``.
+Read ``strict_all`` there: the share of ALL the stars with a period, a star without an estimate as a miss.
 """
 from __future__ import annotations
 
@@ -34,13 +37,14 @@ def logp_probe(args, inputs=None):
     return card_class.run(args, tasks=("logp",), inputs=inputs)
 
 
-def peak_stars(ckpt, data=None, n=1000, split="validation"):
+def peak_stars(ckpt, data=None, n=1000, split="validation", surveys=None):
     """The stars the peak test scores: a seeded draw of ``n`` stars of ``split`` that have a catalogue
     period (``n`` above their number = all of them). Returns ``(index, idx, recs, n_all)``: each star's
     place in the full split, its place among the stars with a period, the records, and how many stars
-    of the split have a period."""
+    of the split have a period. ``surveys`` (for example ``["all"]``): the bands kept, in place of the
+    checkpoint's own survey list; needed for the data of a survey the encoder was not trained on."""
     _, meta = load_encoder(ckpt, "cpu")
-    dargs = data_args_from(meta.args)
+    dargs = data_args_from(meta.args, argparse.Namespace(surveys=surveys) if surveys else None)
     if data:
         dargs.data = data
     stars = load_data(dargs, splits=(split,))[split]
@@ -77,22 +81,36 @@ def peak_periods(ckpt, recs, idx, split="validation", dev=None, label=""):
     return p_hat, meta.step
 
 
-def peak_hits(ckpts, data=None, n=1000, split="validation", label="", save=None, dev=None):
+def peak_hits(ckpts, data=None, n=1000, split="validation", label="", save=None, dev=None, surveys=None):
     """The spectral-peak hit rates of every checkpoint on the same stars (picked with the first
-    checkpoint's data arguments). Returns ``{ckpt: dict(split, step, n, strict, alias)}``."""
+    checkpoint's data arguments). Returns ``{ckpt: dict(split, step, n, strict, alias, ...)}``.
+
+    ``strict`` and ``alias`` are shares of the ``n`` stars that HAVE an estimate (a star with no window of
+    32 tokens has none). ``strict_all`` and ``alias_all`` are shares of all ``n_stars`` probed stars, a star
+    without an estimate counted as a miss: the numbers to compare across surveys, since a sparse survey
+    leaves more stars without an estimate (``n_no_estimate``). A checkpoint without a period layer is
+    skipped with a line."""
     dev = dev or eval_device()
-    index, idx, recs, n_all = peak_stars(ckpts[0], data, n, split)
+    index, idx, recs, n_all = peak_stars(ckpts[0], data, n, split, surveys)
     p_true = np.array([r.period for r in recs], float)
     print(f"[{label}] {n_all} {split} stars with a period, {len(recs)} probed, device {dev}", flush=True)
-    saved = dict(index=index, p_true=p_true, super=np.array([str(r.meta.get("superclass_str", "?")) for r in recs]))
+    saved = dict(index=index, p_true=p_true, super=np.array([str(r.meta.get("superclass_str", "?")) for r in recs]),
+                 ids=np.array([str(r.meta.get("id")) for r in recs]))
     out = {}
     for ck in ckpts:
+        if not spectral_layers(load_encoder(ck, "cpu")[0]):
+            print(f"[{label}] {ck}: no period layer, skipped", flush=True)
+            out[ck] = dict(split=split, skipped="this encoder has no period layer")
+            continue
         p_hat, step = peak_periods(ck, recs, idx, split, dev, label)
         n_ok, strict, alias = period_hits(p_hat, p_true)
         fmt = lambda v: "/".join(f"{x:.3f}" for x in v)
         print(f"[{label}] {ck} (step {step}) vs table period: n={n_ok}  strict within 10/1/0.1/0.01 % = {fmt(strict)}  |  alias-tolerant {fmt(alias)}", flush=True)
         saved["p_hat:" + ck] = p_hat
-        out[ck] = dict(split=split, step=step, n_stars=len(recs), n=n_ok, tolerances=[0.1, 0.01, 0.001, 1e-4], strict=strict, alias=alias)
+        share = n_ok / max(len(recs), 1)  # a star without an estimate is a miss
+        out[ck] = dict(split=split, step=step, n_stars=len(recs), n=n_ok, tolerances=[0.1, 0.01, 0.001, 1e-4], strict=strict, alias=alias,
+                       n_no_estimate=len(recs) - n_ok, strict_all=[v * share for v in strict], alias_all=[v * share for v in alias])
+        print(f"[{label}]   of all {len(recs)} stars ({len(recs) - n_ok} without an estimate): strict {fmt(out[ck]['strict_all'])}  |  alias-tolerant {fmt(out[ck]['alias_all'])}", flush=True)
     if save:
         np.savez(save, **saved)
         print("saved", save, flush=True)
@@ -107,6 +125,8 @@ def main(argv=None):
     g.add_argument("--n", type=int, default=1000, help="stars probed (the jobs use 100000 = all)")
     g.add_argument("--split", default="validation", help="the split scored (the card uses validation)")
     g.add_argument("--label", default="")
+    g.add_argument("--surveys", nargs="+", default=None, help="the bands kept, in place of the checkpoint's survey list; 'all' = every band of --data "
+                   "(needed for the data of a survey the encoder was not trained on)")
     g.add_argument("--save", default=None, help="npz with every probed star's index in the split, true period and each checkpoint's estimate (NaN = none)")
     g = p.add_argument_group("log-period probe")
     g.add_argument("--latents", default=None, help="cache with the train and validation splits (experiments.eval.encode)")
@@ -120,7 +140,7 @@ def main(argv=None):
         p.error("--latents and --test-latents go together")
     results = {}
     if a.ckpts:
-        results["peak"] = peak_hits(a.ckpts, a.data, a.n, a.split, a.label, a.save)
+        results["peak"] = peak_hits(a.ckpts, a.data, a.n, a.split, a.label, a.save, surveys=a.surveys)
     if a.latents:
         results["logp"] = logp_probe(a)
     if a.out:
