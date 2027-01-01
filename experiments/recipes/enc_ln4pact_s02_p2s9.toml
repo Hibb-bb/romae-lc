@@ -1,3 +1,5 @@
+# CORRECTION (2027-01-01): the text below says the readouts use the mean of the encoder's outputs. They do not: they read
+# the CLS output of a window. So this recipe trains a vector no readout uses. enc_ln4pact_s02_p2sc puts the loss on the CLS output.
 # enc_ln4pact_s02_p2s9: enc_ln4pact_s02_p2 (the fixed recipe) with a loss on the encoder's own output:
 # the summary loss, and 4 thin views per window that keep 10 % of the points (90 % hidden).
 # A side experiment. Why: in the fixed recipe no loss acts on the encoder's output. The encoder's main layers

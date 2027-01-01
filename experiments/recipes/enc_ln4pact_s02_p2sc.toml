@@ -1,0 +1,17 @@
+# enc_ln4pact_s02_p2sc: enc_ln4pact_s02_p2s with the summary loss on the CLS output (star_pool = "cls").
+# One change against enc_ln4pact_s02_p2s: the summary of a view is the encoder's CLS output of the view, not
+# the mean of its point outputs.
+# Why: the readouts (experiments.eval.encode, card_class, card_xsurvey) read the CLS output of a window. In the
+# fixed recipe no loss acts on it: it learns only because the predictor reads it and because the period
+# layer's summary is added to it. enc_ln4pact_s02_p2s put the summary loss on the MEAN of the point outputs,
+# a vector that no readout uses, so that run did not test a loss on the vector we evaluate. This one does.
+# Everything else is enc_ln4pact_s02_p2s: projector (512, 512, 128), pull to the mean projection of the two
+# global views, SIGReg over the stars of the batch, star_weight 1.0, star_lambda 0.02.
+# Judge on ZTF next to enc_ln4pact_s02_p2_ztf and enc_ln4pact_s02_p2s_ztf (107,200 steps, validation stars):
+# the MLP probe and the LINEAR probe (card_xsurvey --probe linear) for class and period; the forecast cards
+# must not fall; the readout moved between surveys (experiments/jobs/matched.sh).
+# Watch in the log: star_inv (falls), star_z_std (stays near 1: no collapse), lejepa_pred_r2, fold_wrong.
+extends = "enc_ln4pact_s02_p2s.toml"
+
+[star]
+star_pool = "cls"
