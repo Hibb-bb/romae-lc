@@ -117,10 +117,15 @@ def probe_inputs(latents, test_latents):
     return tabs, Z, labels
 
 
-def star_probe(task, tabs, Z, labels, hp, dev=None, t0=None):
+def star_probe(task, tabs, Z, labels, hp, dev=None, t0=None, preds=None):
     """Fit the probe for one task (``class`` or ``logp``), every pool and seed of ``hp``.
     Returns ``{"<task>/<pool>": dict(seeds=[...], mean_std={...})}`` with the TEST scores of the epoch
-    that was best on validation (``val_best``)."""
+    that was best on validation (``val_best``).
+
+    ``preds``: a dict that is filled with what the probe says for every test star, when given:
+    ``preds["<task>/<pool>"] = dict(sel=the rows of tabs["test"] that are scored, y=their true value,
+    pred=[one array per seed])``; ``pred`` is the class index (``class``) or log10 of the period (``logp``).
+    The scores are the same with and without it."""
     dev = dev or eval_device()
     t0 = t0 or time.time()
     lab = {l: i for i, l in enumerate(labels)}
@@ -185,7 +190,11 @@ def star_probe(task, tabs, Z, labels, hp, dev=None, t0=None):
                 if key > best:
                     best, best_state = key, {k_: t_.detach().clone() for k_, t_ in net.state_dict().items()}
             net.load_state_dict(best_state)
-            te = scores(task, predict("test"), ys["test"][sel["test"]], labels)
+            out_te = predict("test")
+            te = scores(task, out_te, ys["test"][sel["test"]], labels)
+            if preds is not None:
+                slot = preds.setdefault(f"{task}/{pool}", dict(sel=sel["test"].copy(), y=ys["test"][sel["test"]].copy(), pred=[]))
+                slot["pred"].append(out_te.argmax(1) if task == "class" else out_te[:, 0].copy())
             te["val_best"] = float(best)
             per_seed.append(te)
             print(f"[{task}/{pool}] seed {seed}: test {json.dumps({k: round(v, 4) for k, v in te.items()})}  ({time.time() - t0:.0f}s)", flush=True)
@@ -193,6 +202,79 @@ def star_probe(task, tabs, Z, labels, hp, dev=None, t0=None):
         results[f"{task}/{pool}"] = dict(seeds=per_seed, mean_std=agg)
         print(f"[{task}/{pool}] TEST " + "  ".join(f"{k} {m:.4f} ± {s:.4f}" for k, (m, s) in agg.items()), flush=True)
     return results
+
+
+#: The strengths of the L2 penalty the linear probe tries; the one that is best on validation is kept.
+LINEAR_L2 = (1e-5, 1e-4, 1e-3, 1e-2, 1e-1)
+
+
+def linear_probe(task, tabs, labels, dev=None, t0=None, preds=None, l2s=LINEAR_L2):
+    """The linear probe: ONE linear layer on the star vector (the mean of the star's valid window latents,
+    ``tabs[split]["mean"]``, standardised with the train stars). No hidden layer and no random seed.
+
+    ``class``: multinomial logistic regression with balanced class weights (L-BFGS on all train stars).
+    ``logp``: ridge regression on log10 of the period (closed form). The L2 strength is the one of ``l2s``
+    that is best on the validation stars (macro F1 / R2). Returns and fills ``preds`` as :func:`star_probe`,
+    with the key ``"<task>/linear"`` and one "seed" (the fit has no randomness)."""
+    dev = dev or eval_device()
+    t0 = t0 or time.time()
+    lab = {l: i for i, l in enumerate(labels)}
+    sel, ys, X = {}, {}, {}
+    for s, t in tabs.items():
+        if task == "class":
+            keep = np.isin(t["fine"], labels)
+            ys[s] = np.array([lab.get(c, -1) for c in t["fine"]])
+        else:
+            keep = np.isfinite(t["logp"])
+            ys[s] = t["logp"].astype(np.float32)
+        sel[s] = np.flatnonzero(keep)
+    tr = torch.as_tensor(np.asarray(tabs["train"]["mean"])[sel["train"]], dtype=torch.float64, device=dev)
+    mu, sd = tr.mean(0), tr.std(0) + 1e-6
+    for s in tabs:
+        X[s] = (torch.as_tensor(np.asarray(tabs[s]["mean"])[sel[s]], dtype=torch.float64, device=dev) - mu) / sd
+    n, d = X["train"].shape
+    if task == "class":
+        y = torch.as_tensor(ys["train"][sel["train"]], device=dev).long()
+        cnt = torch.bincount(y, minlength=len(labels)).double()
+        w = (len(y) / (len(labels) * cnt.clamp_min(1)))[y]  # balanced: every class weighs the same in total
+
+        def fit(l2):
+            W = torch.zeros(d + 1, len(labels), dtype=torch.float64, device=dev, requires_grad=True)
+            opt = torch.optim.LBFGS([W], lr=1.0, max_iter=300, history_size=20, tolerance_grad=1e-7, tolerance_change=1e-10, line_search_fn="strong_wolfe")
+
+            def closure():
+                opt.zero_grad()
+                loss = (F.cross_entropy(X["train"] @ W[:d] + W[d], y, reduction="none") * w).sum() / w.sum() + 0.5 * l2 * (W[:d] ** 2).sum()
+                loss.backward()
+                return loss
+
+            opt.step(closure)
+            W = W.detach()
+            return lambda split: (X[split] @ W[:d] + W[d]).float().cpu().numpy()
+    else:
+        y = torch.as_tensor(ys["train"][sel["train"]], dtype=torch.float64, device=dev)
+        ymu = y.mean()
+        gram, xty = X["train"].T @ X["train"] / n, X["train"].T @ (y - ymu) / n
+
+        def fit(l2):
+            W = torch.linalg.solve(gram + l2 * torch.eye(d, dtype=torch.float64, device=dev), xty)
+            return lambda split: ((X[split] @ W + ymu)[:, None]).float().cpu().numpy()
+
+    best, best_l2, best_fn = -np.inf, None, None
+    for l2 in l2s:
+        fn = fit(l2)
+        v = scores(task, fn("validation"), ys["validation"][sel["validation"]], labels)
+        key = v["macro_f1"] if task == "class" else v["r2"]
+        if key > best:
+            best, best_l2, best_fn = key, l2, fn
+    out_te = best_fn("test")
+    te = scores(task, out_te, ys["test"][sel["test"]], labels)
+    if preds is not None:
+        preds[f"{task}/linear"] = dict(sel=sel["test"].copy(), y=ys["test"][sel["test"]].copy(), pred=[out_te.argmax(1) if task == "class" else out_te[:, 0].copy()])
+    te["val_best"], te["l2"] = float(best), float(best_l2)
+    agg = {k: [float(v), 0.0] for k, v in te.items()}
+    print(f"[{task}/linear] test {json.dumps({k: round(v, 5) for k, v in te.items()})}  ({time.time() - t0:.0f}s)", flush=True)
+    return {f"{task}/linear": dict(seeds=[te], mean_std=agg)}
 
 
 def run(args, tasks=("class",), inputs=None):
