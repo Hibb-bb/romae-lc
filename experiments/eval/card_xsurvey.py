@@ -59,6 +59,16 @@ score cache, without their labels (so the score cache needs a train split):
   the cross-match of N stars: it is not label-free in that sense. N is in the output (``align.n_matched``).
 
 With ``--align`` and a pair cache, the retrieval block gets a third kind, ``aligned``.
+
+``--save-pred FILE.npz`` also writes what the probes say for every scored star (``experiments.eval.matched``
+reads it): ``ids`` (Gaia id), ``fine`` (true class name), ``logp`` (true log10 period), ``labels`` (the class
+names scored), ``class_pred`` [seeds, stars] (index into ``labels``; -1 for a star whose class is not scored)
+and ``logp_pred`` [seeds, stars] (NaN for a star without a period). The scores are the same with and without it.
+
+``--probe linear`` replaces the star probe by ONE linear layer on the star vector (the mean of the star's valid
+window latents, standardised with the fit train stars): logistic regression with balanced class weights for the
+class, ridge regression for log10 of the period. The L2 strength is picked on the validation stars. The fit has no
+randomness, so there is one "seed" and the +- is 0. The result keys are ``class/linear`` and ``logp/linear``.
 """
 from __future__ import annotations
 
@@ -277,6 +287,9 @@ def parse_args(argv=None):
                    help="the split of the score cache that is scored. validation: the test stars stay untouched, and the epoch is picked on a tenth of the fit train stars")
     p.add_argument("--align", default="none", choices=["none", "centre", "spread", "rotation"],
                    help="move the score latents with the score survey's own train stars before the probe (see the text above)")
+    p.add_argument("--probe", default="mlp", choices=["mlp", "linear"],
+                   help="mlp (default): the star probe of card_class. linear: one linear layer on the mean window latent of the star (card_class.linear_probe)")
+    p.add_argument("--save-pred", default=None, help="npz with the probes' answer for every scored star (see the text above)")
     p.add_argument("--name", default=None, help="name of the JSON file (default: RUN_FIT_to_SCORE)")
     p.add_argument("--out", default="experiments/results/xsurvey", help="folder of the JSON file")
     card_class.add_probe_args(p)
@@ -355,11 +368,19 @@ def run(args) -> dict:
 
     # ---- 1 and 2: the class probe and the log-period probe
     tasks = [t for t in args.tasks if min(n_task[t].values()) > 0 and (t != "class" or labels)]
+    preds = {} if args.save_pred else None
     aligned = None  # with --align: a function that moves score-survey vectors [n, D] (numpy) into the fit frame
     for t in args.tasks:
         if t not in tasks:
             print(f"[{name}] the {t} probe is skipped: a split has no star for it ({n_task[t]})", flush=True)
-    if tasks:
+    if tasks and args.probe == "linear":
+        if args.align != "none":
+            raise SystemExit("--probe linear does not take --align")
+        results["probe"] = dict(kind="linear", l2=list(card_class.LINEAR_L2))
+        for task in tasks:
+            res = card_class.linear_probe(task, tabs, labels, dev, t0, preds=preds)
+            results[task] = {key.split("/", 1)[1]: val for key, val in res.items()}
+    elif tasks:
         zfit = torch.cat([c["z"].float() for c in fits])
         tr_rows = np.concatenate([np.asarray(r) for r in tabs["train"]["rows"]])
         mu, sd = zfit[tr_rows].mean(0), zfit[tr_rows].std(0) + 1e-6
@@ -371,7 +392,7 @@ def run(args) -> dict:
             Z["test"] = torch.from_numpy(aligned(score["z"].float().numpy())).float()
             print(f"[{name}] align {args.align}: {results['align']}", flush=True)
         for task in tasks:
-            res = card_class.star_probe(task, tabs, Z, labels, args, dev, t0)
+            res = card_class.star_probe(task, tabs, Z, labels, args, dev, t0, preds=preds)
             results[task] = {key.split("/", 1)[1]: val for key, val in res.items()}
         del Z
 
@@ -409,6 +430,20 @@ def run(args) -> dict:
                     sp.update(surveys=[survey_name(score), survey_name(pair)], score_fit=sfit["path"], pair_fit=pfit["path"])
                     print(f"[{name}] survey probe {survey_name(score)} against {survey_name(pair)}: balanced accuracy {sp['balanced_accuracy']:.4f} "
                           f"(0.5 = cannot be told apart); {sp['n_train_stars']} train stars, {sp['n_test_stars']} test stars", flush=True)
+
+    if args.save_pred:
+        n_te = len(tabs["test"]["ids"])
+        saved = dict(ids=tabs["test"]["ids"].astype(str), fine=tabs["test"]["fine"].astype(str), logp=tabs["test"]["logp"], labels=np.array(labels, dtype=str))
+        for task, fill, dtype in (("class", -1, np.int64), ("logp", np.nan, np.float64)):
+            slot = (preds or {}).get(f"{task}/{'linear' if args.probe == 'linear' else args.pools[0]}")
+            if slot is None:
+                continue
+            full = np.full((len(slot["pred"]), n_te), fill, dtype=dtype)
+            full[:, slot["sel"]] = np.stack(slot["pred"])
+            saved[f"{task}_pred"] = full
+        Path(args.save_pred).parent.mkdir(parents=True, exist_ok=True)
+        np.savez(args.save_pred, **saved)
+        print(f"[{name}] wrote {args.save_pred}", flush=True)
 
     # ---- the short summary
     for task, keys in (("class", ("macro_f1", "acc")), ("logp", ("r2", "rec10"))):
