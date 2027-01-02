@@ -1,0 +1,34 @@
+{
+ "about": "Which runs belong to the ICML paper. Read by experiments.eval.collect when it joins the tables (--merge); it fills the column 'paper'. Each rule is [pattern, group]. The pattern is matched against the run name (for a row without a run: against the path of its file), with * and ? as in file names. The FIRST rule that matches wins. A run that no rule matches is 'history'. To move a run, add or change a line here and join the tables again; no result file is touched.",
+ "groups": {
+  "main": "the fixed recipe and the three matched baselines, on the three surveys or on ZTF, with their seeds",
+  "few_label": "the runs of the few-label table: fine-tuned models and the supervised model on a share of the labels",
+  "variant": "the fixed recipe with one thing changed (design table, other training surveys, a collaborator's survey pair)",
+  "tuning": "runs that only chose a training setting of a paper run (for example the fine-tuning learning rate)",
+  "history": "everything else: older recipes, kept for the record, not shown on the results page by default"
+ },
+ "rules": [
+  ["enc_ln4pact_s02_p2_zac", "main"],
+  ["enc_ln4pact_s02_p2_zac165", "main"],
+  ["enc_ln4pact_s02_p2_zac_s[0-9]", "main"],
+  ["enc_ln4pact_s02_p2_zac165_s[0-9]", "main"],
+  ["enc_ln4pact_s02_p2_ztf", "main"],
+  ["enc_ln4pact_s02_p2_ztf_s[0-9]", "main"],
+  ["enc_ln4pact_s02_p2_ztf_seed[0-9]", "main"],
+  ["bl_mae2_zac", "main"],
+  ["bl_mae2_zac_s[0-9]", "main"],
+  ["bl_romae2_zac", "main"],
+  ["bl_romae2_zac_s[0-9]", "main"],
+  ["bl_sup2_zac", "main"],
+  ["bl_sup2_zac_s[0-9]", "main"],
+
+  ["ft_*2_zac_lr*", "tuning"],
+  ["ft_*2_zac", "few_label"],
+  ["ft_*2_zac_ls*", "few_label"],
+  ["bl_sup2_zac_ls*", "few_label"],
+
+  ["enc_ln4pact_s02_p2*", "variant"],
+  ["bl_*2_*", "variant"],
+  ["ft_*2_*", "variant"]
+ ]
+}

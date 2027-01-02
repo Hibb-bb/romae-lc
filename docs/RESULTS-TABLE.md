@@ -75,3 +75,21 @@ What the page should do:
 - Click a cell to see the rows behind it, with `file` and `note`.
 - A bar or line chart of the current pivot.
 - Copy the current pivot as a LaTeX table.
+
+## Which runs belong to the paper (the column `paper`)
+
+The rule is one file: `experiments/tables/paper_runs.json`. It is a list of `[pattern, group]` lines. The
+pattern is matched against the run name; the first line that matches wins; a run that no line matches is
+`history`. The column is filled when the tables are joined (`--merge`), so changing the rule needs no new
+run of the collector on any machine, and no result file is touched.
+
+| Group | What is in it |
+|---|---|
+| `main` | the fixed recipe `enc_ln4pact_s02_p2` and the three matched baselines (`bl_mae2`, `bl_romae2`, `bl_sup2`), on the three surveys or on ZTF, with their seeds |
+| `few_label` | the fine-tuned runs (`ft_*2_zac`, `ft_*2_zac_ls*`) and the supervised model on a share of the labels |
+| `variant` | the fixed recipe with one thing changed: `p2ts`, `p2k`, `p2d4`, `p2s`, other training surveys (`_union`, `_isect_*`) |
+| `tuning` | runs that only chose a setting of a paper run (`ft_*_lr*`) |
+| `history` | everything else: older recipes. Kept in the table, hidden on the page |
+
+**For the results page:** show only rows where `paper` is not `history`, by default. Offer `paper` as a
+filter, with a switch "show older runs" that is off at the start.

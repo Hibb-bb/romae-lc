@@ -18,7 +18,7 @@ in silence. A label that had to be taken from a file name, or from the run's def
 """
 from __future__ import annotations
 
-import argparse, csv, json, re, time
+import argparse, fnmatch, csv, json, re, time
 from pathlib import Path
 
 COLUMNS = [
@@ -49,6 +49,7 @@ COLUMNS = [
     ("stars", "all, or common (only stars that are in every compared survey)"),
     ("subset", "part of the stars or points: a class, a group of classes, labels per class, a time bin, a baseline"),
     ("n", "number of stars or points scored"),
+    ("paper", "does the run belong to the paper: main, few_label, variant, tuning, or history (older recipes; hide these by default). Set by experiments/tables/paper_runs.json when the tables are joined"),
     ("smoke", "1 if the file comes from a small trial run (a cut-down data set); hide these by default"),
     ("commit", "code commit that wrote the file"),
     ("machine", "machine the file was collected on"),
@@ -546,7 +547,19 @@ def write_csv(rows, path: Path):
             w.writerow({c: clean(r.get(c)) for c in NAMES})
 
 
+def paper_group(row, rules) -> str:
+    """The group of a row under the rules of paper_runs.json: the first pattern that matches the run name (or, for a
+    row without a run, the path of its file) wins; nothing matches -> history."""
+    name = row.get("run") or row.get("file") or ""
+    for pattern, group in rules:
+        if fnmatch.fnmatchcase(name, pattern):
+            return group
+    return "history"
+
+
 def merge(folder: Path):
+    rules_file = folder / "paper_runs.json"
+    rules = json.loads(rules_file.read_text())["rules"] if rules_file.exists() else []
     seen, rows = {}, []
     for p in sorted(folder.glob("*.csv")):
         if p.name == "all.csv":
@@ -558,6 +571,8 @@ def merge(folder: Path):
                     continue  # the same number from the same file on two machines: keep the newer one
                 seen[k] = r
     rows = list(seen.values())
+    for r in rows:
+        r["paper"] = paper_group(r, rules)
     write_csv(rows, folder / "all.csv")
     payload = dict(columns=[dict(name=c, about=a) for c, a in COLUMNS], rows=rows)
     (folder / "all.js").write_text("window.RESULTS = " + json.dumps(payload) + ";\n")
