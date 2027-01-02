@@ -105,7 +105,8 @@ def scores(task, pred, y, labels=None):
 
 def probe_inputs(latents, test_latents):
     """What the star probe needs from the two caches: the star tables, the window latents standardised
-    with the train statistics, and the class names (the train classes without the anomaly classes)."""
+    with the train statistics, and the class names (the train classes without the anomaly classes;
+    a star marked by ``anom_flag`` wears a parent class, which is scored)."""
     cache, tcache, tabs = star_tables(latents, test_latents)
     labels = sorted(set(tabs["train"]["fine"].tolist()) - set(ANOMALY_CLASSES))
     Ztr = cache["z"].float()
@@ -132,6 +133,8 @@ def star_probe(task, tabs, Z, labels, hp, dev=None, t0=None, preds=None):
     sel, ys = {}, {}
     for s, t in tabs.items():
         if task == "class":
+            # a star marked by anom_flag wears the label of a parent class and is scored as one
+            # (decision of 2026-12-09); only a fine label of ANOMALY_CLASSES stays out, via `labels`
             keep = np.isin(t["fine"], labels)
             ys[s] = np.array([lab.get(c, -1) for c in t["fine"]])
         else:

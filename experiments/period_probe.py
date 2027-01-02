@@ -62,7 +62,7 @@ import torch.nn.functional as F
 
 from experiments import fold
 from experiments.checkpoint import load_encoder
-from experiments.data import data_args_from, fine_class, load_data, superclass
+from experiments.data import data_args_from, fine_class, is_anomaly, load_data, superclass
 from experiments.probes import hand_features, HEADLINE
 from experiments.utils import add_device_arg, dump_json, get_device, JsonlLog, seed_all
 
@@ -188,7 +188,8 @@ def amplitude(record) -> float:
 def object_table(cache: dict, split: str, records, bands, min_tokens: int) -> dict:
     """Everything the regressors and the tables need for one split, one row
     per kept object: the pooled latents, the hand features, the target and
-    the binning variables."""
+    the binning variables. ``anom`` marks the anomaly stars, which the class
+    probe leaves out and the period metrics keep."""
     pooled = pool_latents(cache, split, min_tokens)
     objs = cache["objects"][split]
     keep = pooled["keep"]
@@ -211,6 +212,7 @@ def object_table(cache: dict, split: str, records, bands, min_tokens: int) -> di
         logp=np.log10(period),
         superclass=np.array([superclass(r) for r in recs]),
         fine=np.array([fine_class(r) for r in recs]),
+        anom=np.array([is_anomaly(r) for r in recs], dtype=bool),
         ids=[str(r.meta.get("id") or f"{split}:{int(i)}") for r, i in zip(recs, index)],
         n_valid=pooled["n_valid"],
         points=pooled["points"],

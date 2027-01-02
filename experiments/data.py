@@ -155,7 +155,25 @@ def fine_class(record: Record) -> str:
 #: the kind of object the anomaly scores are meant to find, so a classifier
 #: must not be trained to name them. Their periods still count in every
 #: period metric and they stay in the training data.
+#:
+#: This names a FINE LABEL, not an anomaly as such. The PC sets of 2026-12
+#: label an anomaly with its parent class and mark it with ``anom_flag``
+#: instead, and those stars are kept in the class probe and the card
+#: (decision of 2026-12-09): the label they carry is one of the 13 scored
+#: classes, so the classifier is not being taught an anomaly's own name.
+#: Use :func:`is_anomaly` to find them -- for an anomaly score, or to leave
+#: them out on purpose, as ``classify_rf --exclude-anomaly`` does.
 ANOMALY_CLASSES = ("RRab-Blazhko", "RRc-Blazhko", "EW/EB-OC")
+
+
+def is_anomaly(record: Record) -> bool:
+    """True for an anomaly star, however its set spells it.
+
+    The PC sets of 2026-12 and later carry a boolean ``anom_flag`` column and give the star the label of
+    its parent class (a Blazhko RRab is ``RRAB``), so :data:`ANOMALY_CLASSES` matches nothing in them and
+    a name test silently keeps every anomaly. The earlier sets have no flag and spell the anomaly in
+    ``class_str``. Either mark counts, so one test serves both and a mixed set as well."""
+    return bool(record.meta.get("anom_flag", False)) or fine_class(record) in ANOMALY_CLASSES
 
 
 def survey_list(value) -> tuple[str, ...] | None:

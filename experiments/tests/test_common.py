@@ -233,3 +233,87 @@ def test_probe_metrics_and_baseline(records):
     )
     assert line == "ROT 0.10/5 ECL 0.50/10 X 0.20/1"
     assert describe_probe(m).startswith("probe acc")
+
+
+def test_is_anomaly_reads_flag_and_name():
+    """An anomaly must be found whichever way its set marks it.
+
+    The PC sets of 2026-12 and later carry a boolean ``anom_flag`` and label the star with its parent
+    class; the earlier sets have no flag and spell the anomaly in ``class_str``. A name test alone sees
+    only the second kind, so anything that wants a real anomaly (an anomaly score,
+    ``classify_rf --exclude-anomaly``) has to ask this function, not the label."""
+    from src import Record
+    from experiments.data import ANOMALY_CLASSES, fine_class, is_anomaly
+
+    def rec(fine, flag=None):
+        meta = {"class_str": fine, "superclass_str": "RR"}
+        if flag is not None:
+            meta["anom_flag"] = flag
+        return Record(np.zeros(1, np.float32), np.zeros(1, np.float32), np.ones(1, np.float32),
+                      np.zeros(1, np.int64), 0, 1.0, meta)  # fmt: skip
+
+    new_anom, new_norm = rec("RRAB", True), rec("RRAB", False)
+    assert is_anomaly(new_anom) and not is_anomaly(new_norm)
+    assert fine_class(new_anom) not in ANOMALY_CLASSES  # a name test cannot see this one at all
+    old_anom, old_norm = rec("RRab-Blazhko"), rec("RRAB")  # no flag column at all
+    assert is_anomaly(old_anom) and not is_anomaly(old_norm)
+    assert all(is_anomaly(rec(c)) for c in ANOMALY_CLASSES)
+    assert is_anomaly(rec("EW/EB", True)) and is_anomaly(rec("RRc-Blazhko", False))  # either mark counts
+
+
+def test_object_table_marks_anomalies(records):
+    """``object_table`` carries the anomaly mark, so a caller that wants the rows apart can have them
+    (``classify_rf --exclude-anomaly``): the class names no longer tell them apart."""
+    import copy
+
+    from experiments.period_probe import object_table
+
+    recs = copy.deepcopy(list(records))  # the fixture is module-scoped: do not touch its meta
+    for i, r in enumerate(recs):
+        r.meta["class_str"] = r.meta["superclass_str"] = "RRAB"
+        r.meta["anom_flag"] = i < 3
+    n = len(recs)
+    cache = {
+        "objects": {"train": {"index": torch.arange(n), "period": torch.ones(n)}},
+        "z": torch.zeros(n, 4),
+    }
+    rows = [np.array([i]) for i in range(n)]
+    import experiments.period_probe as pp
+
+    pooled = dict(keep=np.ones(n, bool), mean=np.zeros((n, 4), np.float32), max=np.zeros((n, 4), np.float32),
+                  n_valid=np.ones(n), points=np.ones(n), first_start=np.zeros(n), rows=rows)  # fmt: skip
+    old = pp.pool_latents
+    pp.pool_latents = lambda *a, **k: pooled
+    try:
+        tab = object_table(cache, "train", recs, [0, 1], 1)
+    finally:
+        pp.pool_latents = old
+    assert tab["anom"].dtype == bool and tab["anom"].sum() == 3
+    assert list(tab["anom"][:3]) == [True, True, True] and not tab["anom"][3:].any()
+
+
+def test_class_probe_keeps_flagged_anomalies(records):
+    """Decision of 2026-12-09: a star marked by ``anom_flag`` is scored under the class it wears, so
+    it stays in the class probe. Only a fine label of ANOMALY_CLASSES is still left out."""
+    import copy
+
+    from experiments.probes import hand_features, probe_metrics
+
+    recs = copy.deepcopy(list(records))  # the fixture is module-scoped
+    for i, r in enumerate(recs):
+        r.meta["anom_flag"] = i % 4 == 0  # 6 of 24 flagged, spread over both splits
+    tr, va = recs[:16], recs[16:]
+    bands = sorted({int(b) for r in recs for b in r.bands})
+    x_tr = np.stack([hand_features(r, bands) for r in tr])
+    x_va = np.stack([hand_features(r, bands) for r in va])
+    m = probe_metrics(x_tr, tr, x_va, va, 5, min_train=1, min_val=1)
+    assert m["n_class_excluded"] == 0  # a flag alone excludes nobody
+    assert m["n_anomaly_kept"] == sum(r.meta["anom_flag"] for r in recs) == 6  # and they are counted
+
+    named = copy.deepcopy(recs)  # the old spelling still goes out
+    for r in named[:2] + named[16:18]:
+        r.meta["class_str"] = "RRab-Blazhko"
+    tr2, va2 = named[:16], named[16:]
+    m2 = probe_metrics(np.stack([hand_features(r, bands) for r in tr2]), tr2,
+                       np.stack([hand_features(r, bands) for r in va2]), va2, 5, min_train=1, min_val=1)  # fmt: skip
+    assert m2["n_class_excluded"] == 4

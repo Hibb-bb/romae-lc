@@ -475,6 +475,8 @@ def build_loaders(args, data, cfg, spec, extra=()):
         w = loader.star_weights
         is_extra = np.asarray(loader.dataset.indices) >= n_main
         if args.class_balance > 1:  # the share of the draws per class, before and after
+            # dataset.records are the KEPT records, in the order of dataset.indices (and of w); indices are
+            # positions in the input list, so they overrun records as soon as the span filter drops one.
             lab = np.asarray([str(r.meta.get("superclass_str", "?")) for r in loader.dataset.records], dtype=object)
             parts = [f"{c} {(lab == c).mean():.1%} -> {w[lab == c].sum() / w.sum():.1%}" for c in sorted(set(lab), key=lambda c: -(lab == c).sum())]
             print(f"class balance cap {args.class_balance:g}: share of the stars -> share of the draws: " + ", ".join(parts))

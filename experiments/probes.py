@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader
 
 from src import FrameDataset, Record, time_shuffle_score
 
-from experiments.data import ANOMALY_CLASSES, fine_class, subset, superclass
+from experiments.data import ANOMALY_CLASSES, fine_class, is_anomaly, subset, superclass
 
 
 def _standardize(z_tr, z_va):
@@ -143,9 +143,11 @@ def probe_metrics(
     superclass mean, so class-level period differences do not count) and
     per superclass with at least ``min_train`` / ``min_val`` records
     (``r2_by_superclass``, with every superclass's validation count in
-    ``n_by_superclass``). Records of the :data:`ANOMALY_CLASSES` are left out
-    of the class probe (fit and score; ``n_class_excluded`` counts them) and
-    kept in every period metric."""
+    ``n_by_superclass``). Records whose fine label is one of the
+    :data:`ANOMALY_CLASSES` are left out of the class probe (fit and score;
+    ``n_class_excluded`` counts them) and kept in every period metric. A star
+    the newer sets mark with ``anom_flag`` wears the label of a parent class,
+    which IS scored, so it stays in the probe (``n_anomaly_kept`` counts those)."""
     y_tr, y_va = (np.array([r.label for r in rs]) for rs in (r_tr, r_va))
     # records without a period (the Chen set: no clean fold) stay out of the period metrics; unlabelled ones out of the class probe
     p_tr, p_va = (np.log10(np.array([float(r.period) if r.period and r.period > 0 else np.nan for r in rs])) for rs in (r_tr, r_va))
@@ -155,6 +157,10 @@ def probe_metrics(
     )
     out = linear_probe(z_tr[k_tr], y_tr[k_tr], z_va[k_va], y_va[k_va], n_classes)
     out["n_class_excluded"] = int((~k_tr).sum() + (~k_va).sum())
+    # the flagged anomalies are IN the probe (decision of 2026-12-09): they wear the label of a parent
+    # class, so they are scored as one. This counts them, so their weight in the score stays visible.
+    out["n_anomaly_kept"] = int(sum(is_anomaly(r) and k for rs, ks in ((r_tr, k_tr), (r_va, k_va))
+                                    for r, k in zip(rs, ks)))  # fmt: skip
     f_tr, f_va = np.isfinite(p_tr), np.isfinite(p_va)
     z_tr, p_tr, r_tr = z_tr[f_tr], p_tr[f_tr], [r for r, f in zip(r_tr, f_tr) if f]
     z_va, p_va, r_va = z_va[f_va], p_va[f_va], [r for r, f in zip(r_va, f_va) if f]

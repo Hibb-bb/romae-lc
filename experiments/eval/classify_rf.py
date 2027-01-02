@@ -7,8 +7,9 @@ accuracy, precision, recall, a per-class report, a confusion matrix).
 Feature sets: ``mean`` (the pooled latent averaged over a star's valid
 windows), ``hand`` (the hand-crafted statistics of ``period_probe``, the
 no-model baseline), ``meanhand`` (both). Labels: the fine ``class_str``
-labels of the training split (``--exclude-anomaly`` drops the three anomaly
-classes everywhere).
+labels of the training split (``--exclude-anomaly`` drops the anomaly stars
+everywhere, by fine label or by ``anom_flag``; without it they are kept and
+scored under the class they wear).
 
     python -m experiments.eval.classify_rf --latents latents.pt --test-latents latents_test.pt --features mean hand --out DIR
 """
@@ -22,7 +23,6 @@ from pathlib import Path
 
 import numpy as np
 
-from experiments.data import ANOMALY_CLASSES
 from experiments.eval.common_eval import star_tables
 from experiments.utils import dump_json
 
@@ -66,7 +66,7 @@ def parse_args(argv=None):
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--n-seeds", type=int, default=3, help="final models trained with seed, seed + 58, seed + 158, ... on train + validation")
     p.add_argument("--standardize", action="store_true")
-    p.add_argument("--exclude-anomaly", action="store_true", help="drop the three anomaly classes from every split")
+    p.add_argument("--exclude-anomaly", action="store_true", help="drop the anomaly stars (ANOMALY_CLASSES or anom_flag) from every split")
     p.add_argument("--skip-hpo", action="store_true")
     p.add_argument("--best-params", default=None, help="JSON, with --skip-hpo")
     p.add_argument("--grid", default=None, help="JSON parameter grid (default: the collaborators' 36-point grid)")
@@ -141,7 +141,7 @@ def run(args):
     for s, tab in tables.items():
         keep = np.ones(len(tab["fine"]), dtype=bool)
         if args.exclude_anomaly:
-            keep &= ~np.isin(tab["fine"], ANOMALY_CLASSES)
+            keep &= ~tab["anom"]
         if args.n_objects and keep.sum() > args.n_objects:
             idx = np.flatnonzero(keep)
             keep[:] = False
