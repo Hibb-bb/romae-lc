@@ -31,7 +31,7 @@ python -m experiments.eval.collect --merge
 | `train_surveys` | surveys the model was trained on, joined with `+` |
 | `split_version` | `new`, `old` or `unknown`: which split of the stars the data holds. **Never compare old with new** |
 | `group` | folder of the result file (`windows`, `matched`, `linear`, ...), or `test_card` |
-| `card` | kind of file: `readout`, `pair_errors`, `pair_period`, `test_card`, `few_label`, `forecast` |
+| `card` | kind of file: `readout`, `pair_errors`, `pair_period`, `test_card`, `few_label`, `forecast`, `frozen_share` (few-label probe table), `head_score` (a run's own class head), `target_fold` |
 | `task` | `class`, `period`, `forecast:<task>`, `phase`, `retrieval`, `cost` |
 | `metric` | `macro_f1`, `acc`, `rec10` (period within 10 %), `rec1`, `r2`, `med_dex`, `peak_10_strict`, `peak_10_alias`, `within_2`, `explained`, ... |
 | `value` | the number |
@@ -41,10 +41,10 @@ python -m experiments.eval.collect --merge
 | `survey` | survey whose light curves were scored. `A\|B` for a number about a pair |
 | `split` | `validation` or `test`: the stars that were scored |
 | `window_days` | window length used to encode the light curves |
-| `readout` | `mlp`, `linear`, `peak` (period layer, nothing fitted), `logistic`, `centroid`, `decoder`, `none` |
+| `readout` | `mlp`, `linear`, `peak` (period layer, nothing fitted), `logistic`, `centroid`, `decoder`, `own head`, `none` |
 | `pool` | how windows are pooled in the read-out (`mean`, `attn`, `linear`) |
 | `fit_surveys` | surveys the read-out was fitted on |
-| `fit_kind` | `own` (fitted on the scored survey), `strict` (scored survey not in the fit), `joined` (one of several) |
+| `fit_kind` | `own` (fitted on the scored surveys), `joined` (they are some of the fit surveys), `strict` (none of them is in the fit), `mixed` |
 | `stars` | `all`, or `common` (only stars that are in every compared survey) |
 | `subset` | part of the stars or points: a class group, labels per class, a time bin, a forecast baseline, a pair |
 | `n` | number of stars or points scored |

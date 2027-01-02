@@ -1,6 +1,18 @@
 {
  "run": "experiments/runs/ft_enc2_zac_ls01",
  "seed": 0,
+ "encoder": "finetuned",
+ "encoder_init_from": "enc_ln4pact_s02_p2_zac",
+ "encoder_label_share": 0.01,
+ "split": "test",
+ "select_split": "validation",
+ "surveys": [
+  "ZTF",
+  "ASASSN",
+  "CSS"
+ ],
+ "window_days": 250.0,
+ "stride": 0.25,
  "labels": [
   "ACEP",
   "DCEP",

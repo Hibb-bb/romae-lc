@@ -31,8 +31,8 @@ COLUMNS = [
     ("train_surveys", "surveys the model was trained on, joined with +"),
     ("split_version", "new / old / unknown: which split of the stars the data folder holds. Never mix old and new"),
     ("group", "folder of the result file under results/ (windows, matched, linear, ...), or test_card"),
-    ("card", "kind of file: readout, pair_errors, pair_period, test_card, few_label, forecast"),
-    ("task", "class, period, forecast:<task>, phase, retrieval, cost"),
+    ("card", "kind of file: readout, pair_errors, pair_period, test_card, few_label, forecast, frozen_share, head_score, target_fold"),
+    ("task", "class, period, forecast:<task>, phase, retrieval, cost, fold"),
     ("metric", "macro_f1, acc, rec10 (period within 10 %), r2, within_2, explained, ..."),
     ("value", "the number"),
     ("std", "spread over the seeds or draws of the read-out (not over pretraining seeds)"),
@@ -42,10 +42,10 @@ COLUMNS = [
     ("survey", "survey whose light curves were scored"),
     ("split", "validation or test: the stars that were scored"),
     ("window_days", "window length in days used to encode the light curves"),
-    ("readout", "mlp, linear, peak (period layer, nothing fitted), logistic, centroid, decoder, none"),
+    ("readout", "mlp, linear, peak (period layer, nothing fitted), logistic, centroid, decoder, own head (the run's trained class head), none"),
     ("pool", "how windows are pooled in the read-out (mean, attn, ...)"),
     ("fit_surveys", "surveys the read-out was fitted on, joined with +"),
-    ("fit_kind", "own (fitted on the scored survey), strict (scored survey not in the fit), joined (it is one of several)"),
+    ("fit_kind", "own (fitted on the scored surveys), joined (they are some of the fit surveys), strict (none of them is in the fit), mixed"),
     ("stars", "all, or common (only stars that are in every compared survey)"),
     ("subset", "part of the stars or points: a class, a group of classes, labels per class, a time bin, a baseline"),
     ("n", "number of stars or points scored"),
@@ -184,7 +184,8 @@ def parse_readout(d, runs, ctx):
     survey = surveys_of(score.get("data")) if score.get("surveys") in (None, "all") else str(score.get("surveys"))
     fit_surveys = "+".join(surveys_of(f.get("data")) if f.get("surveys") in (None, "all") else str(f.get("surveys")) for f in fits)
     fit_set = set(fit_surveys.split("+")) if fit_surveys else set()
-    fit_kind = "own" if fit_set == {survey} else ("strict" if survey not in fit_set else "joined")
+    scored = set(survey.split("+")) if survey else set()  # a scored set can hold several surveys
+    fit_kind = "own" if fit_set == scored else ("joined" if scored <= fit_set else ("strict" if not (scored & fit_set) else "mixed"))
     window = score.get("window")
     if window is None:
         m = re.search(r"_w(\d+)(?:_|$)", stem)
@@ -393,6 +394,68 @@ def parse_forecast(d, runs, ctx):
                        note="; ".join(notes + [f"unit: {blk.get('unit')}"]), **r)
 
 
+def _share(x) -> str:
+    return f"{float(x) * 100:g} % of the labels"
+
+
+def parse_frozen_share(d, runs, ctx):
+    """The few-label probe table: the class read-out fitted on a share of the training labels."""
+    run = Path(str(d.get("run") or "")).name
+    notes = ["the split and the survey are not in the file", "seed is the seed of the draw of the labelled stars"]
+    base = base_row(runs, run, notes)
+    info = runs.get(run)
+    for share, blk in (d.get("shares") or {}).items():
+        for key, block in blk.items():
+            if not (key.startswith("class/") and isinstance(block, dict)):
+                continue
+            for metric, value, std, reps in mean_std_rows(block):
+                yield dict(base, card="frozen_share", task="class", metric=metric, value=value, std=std, n_repeat=reps, readout="mlp",
+                           pool=key.split("/", 1)[1], subset=_share(share) + f", draw {d.get('seed')}", n=blk.get("n_fitted"),
+                           window_days=info.get("window"), stars="all", split_version=split_version(info.get("data")),
+                           survey=info.get("train_surveys", ""), fit_surveys=info.get("train_surveys", ""), fit_kind="own", note="; ".join(notes))
+
+
+def parse_head_score(d, runs, ctx):
+    """The class head a run was trained with (supervised or fine-tuned), scored as it is."""
+    run = run_of_ckpt(d.get("ckpt"))
+    notes = ["survey is the run's training data"]
+    base = base_row(runs, run, notes)
+    _steps_from_file(base, notes, d.get("step"))
+    info = runs.get(run)
+    subset = _share(d["label_share"]) if d.get("label_share") is not None else ""
+    for split in ("validation", "test"):
+        blk = d.get(split) or {}
+        for how, scores in blk.items():
+            if not isinstance(scores, dict):
+                continue
+            for metric, value in scores.items():
+                if num(value) is not None:
+                    yield dict(base, card="head_score", task="class", metric=metric, value=value, readout="own head", pool=how, split=split,
+                               subset=subset, n=blk.get("n_stars"), window_days=info.get("window"), stars="all", commit=d.get("commit"),
+                               split_version=split_version(info.get("data")), survey=info.get("train_surveys", ""),
+                               fit_surveys=info.get("train_surveys", ""), fit_kind="own", note="; ".join(notes))
+
+
+def parse_target_fold(d, runs, ctx):
+    """experiments.eval.target_fold: the share of points whose learned target decodes to the wrong brightness."""
+    for run, blk in d.items():
+        notes = []
+        base = base_row(runs, run, notes)
+        for key, vals in blk.items():
+            if key.startswith("noise ") and isinstance(vals, dict):
+                for metric, value in vals.items():
+                    if num(value) is not None:
+                        yield dict(base, card="target_fold", task="fold", metric=metric, value=value, readout="none", subset=f"{key} {blk.get('unit') or ''}".strip(),
+                                   n=blk.get("n_points"), stars="all", split_version=split_version(runs.get(run).get("data")), note="; ".join(notes))
+        for i, turns in enumerate(blk.get("turns") or []):
+            yield dict(base, card="target_fold", task="fold", metric="turns", value=len(turns), readout="none", subset=f"target number {i}",
+                       n=blk.get("n_points"), stars="all", split_version=split_version(runs.get(run).get("data")), note="; ".join(notes))
+
+
+def _is_forecast_block(v) -> bool:
+    return isinstance(v, dict) and any(isinstance(m, dict) and isinstance(m.get("all"), dict) for m in v.values())
+
+
 def kind_of(d) -> str | None:
     if not isinstance(d, dict) or not d:
         return None
@@ -407,13 +470,20 @@ def kind_of(d) -> str | None:
         return "test_card"
     if {"results", "draws", "methods"} <= k:
         return "few_label"
-    if all(isinstance(v, dict) and "unit" in v for v in d.values()):
+    if {"run", "shares"} <= k:
+        return "frozen_share"
+    if "ckpt" in k and ("validation" in k or "test" in k) and any(isinstance((d.get(s) or {}).get("logits"), dict) for s in ("validation", "test")):
+        return "head_score"
+    if all(isinstance(v, dict) and "turns" in v for v in d.values()):
+        return "target_fold"
+    if all(_is_forecast_block(v) for v in d.values()):
         return "forecast"
     return None
 
 
 PARSERS = dict(readout=parse_readout, pair_errors=parse_pair_errors, pair_period=parse_pair_period, test_card=parse_test_card,
-               few_label=parse_few_label, forecast=parse_forecast)
+               few_label=parse_few_label, forecast=parse_forecast, frozen_share=parse_frozen_share, head_score=parse_head_score,
+               target_fold=parse_target_fold)
 
 
 # ---------------------------------------------------------------- collect, write, merge
