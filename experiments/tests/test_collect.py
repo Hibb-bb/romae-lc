@@ -159,3 +159,16 @@ def test_the_sample_files_of_the_other_machine(tmp_path):
     assert (fc["run"], fc["survey"], fc["n"]) == ("pred_a1", "ZTF", 2536752)
     fold = _one(rows, card="target_fold", run="enc_ln4pact_s02_p2_zac165", metric="wrong", subset="noise 0.1 mag")
     assert fold["value"] == 0.0142
+
+
+def test_the_paper_rule():
+    """The real rule file: the final models are 'main', one-change runs 'variant', old recipes 'history'."""
+    import json
+    from pathlib import Path
+    rules = json.loads((Path(__file__).resolve().parents[1] / "tables" / "paper_runs.json").read_text())["rules"]
+    want = {"enc_ln4pact_s02_p2_zac165": "main", "enc_ln4pact_s02_p2_ztf": "main", "bl_romae2_zac_s1": "main", "bl_sup2_zac": "main",
+            "ft_enc2_zac_ls01_s2": "few_label", "bl_sup2_zac_ls10": "few_label", "ft_mae2_zac": "few_label", "ft_mae2_zac_lr3e4": "tuning",
+            "enc_ln4pact_s02_p2ts_zac165": "variant", "enc_ln4pact_s02_p2_union": "variant", "enc_ln4pact_s02_p2_isect_atlas": "variant",
+            "enc_ln2k": "history", "enc_ln4pact_s02_ts_union": "history", "enc_ln4pat_s02_ztf": "history", "bl_mae_ztf": "history", "pred_a1": "history"}
+    assert {r: C.paper_group(dict(run=r), rules) for r in want} == want
+    assert C.paper_group(dict(run="", file="starembed/enc_ln4k_gr/few_all/results.json"), rules) == "history"

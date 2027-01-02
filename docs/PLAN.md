@@ -12,6 +12,96 @@ Both share the encoder and the spectral layer. A run that helps one paper is rep
 older period / phase plan, kept as history. Every item carries a status: **done**, **alive**
 (still the plan), **parked** (not wrong, not now), **dropped** (with the reason). Dates are absolute.
 
+## Status and to-do list (2027-01-02)
+
+This section is the current state. It matches the "Status and to-do list" of the Google doc "Publication
+Plan" (revised 2027-01-01). Where an older section below says something else, this section holds.
+
+**The recipe is fixed: `enc_ln4pact_s02_p2`**, without the cut gradient. Encoder width 384, 6 blocks;
+predictor width 192, 2 layers; the period layer after block 2; the phase as a position of the predictor
+(J = 4); asinh scaling with the turning point at 0.2 mag; training windows of 100, 250, 500 and 1,000 days;
+a target two numbers wide; 165,000 steps on ZTF + ASAS-SN + CSS (107,200 on ZTF alone). ATLAS and LINEAR are
+never trained on. Only a fatal fault reopens the recipe.
+
+**Baselines, same encoder, data and steps:** RoMAE (`bl_romae2`), RoMAE + Period Loss (`bl_mae2`), and the
+supervised model (`bl_sup2`) as a reference that uses class labels. Hand-made features with a random forest
+as a second reference. InfoNCE and DINOv2 rows come from Hong-Yu. Fine-tuned rows are `ft_*`.
+
+**Read-outs:** the MLP probe is the main read-out; a linear column is added. The period from the peak of the
+period layer, with nothing fitted, is a paper number.
+
+**Paper:** 8 pages, two columns. Abstract 2027-01-14, full paper 2027-01-22. One main table, one wide figure
+with several panels (few labels, StarEmbed, physical values, period, forecast), one small table of design
+choices. Terms: view, context, query, outcome. The setup is part of the method section (4.1). Drafts exist
+for the method, the experiments (in part), the related work and two appendices; none is compiled yet.
+
+### Results with the fixed recipe (all preliminary)
+
+One pretraining seed, 165,000 steps, new split, test stars unless said otherwise. Class F1 / period within
+10 %, the read-out fitted on each survey:
+
+| Model | ZTF | ASAS-SN | CSS | ATLAS (unseen) | LINEAR (unseen) |
+|---|---|---|---|---|---|
+| Ours | .689 / .750 | .667 / .689 | .567 / .582 | .585 / .614 | .556 / .553 |
+| RoMAE | .680 / .638 | .621 / .584 | .514 / .451 | .557 / .528 | .511 / .496 |
+| RoMAE + Period Loss | .670 / .709 | .641 / .652 | .524 / .465 | .561 / .535 | .509 / .475 |
+| Supervised (uses labels) | .715 / .772 | .670 / .714 | .590 / .583 | .615 / .648 | .562 / .566 |
+| Hand-made features (class F1 only) | .613 | .531 | .542 | .522 | .429 |
+
+- Among the models trained without class labels, ours is the best in every cell.
+- Few labels, 1 % of the training labels (659 stars), class F1, frozen / fine-tuned, three draws: ours
+  .522 / .517; RoMAE .469 / .493; RoMAE + Period Loss .442 / .486; supervised from nothing .453.
+- Strict test (one read-out fitted on the three seen surveys, used unchanged): every model loses much on the
+  unseen surveys. Class F1 on ATLAS: ours .480, RoMAE .441, RoMAE + Period Loss .468, supervised .541. Our
+  period score on ATLAS falls from .614 to .389. LINEAR, class F1 / period: ours .444 / .472, RoMAE
+  .345 / .245, RoMAE + Period Loss .391 / .346, supervised .415 / .396 (from the other machine, 2027-01-02).
+- Period from the peak of the period layer, nothing fitted (validation stars, the 152,000-step model, 3,893
+  stars common to the surveys): ZTF .813, ASAS-SN .721, CSS .570, ATLAS .676, LINEAR .450. The MLP read-out
+  on the same stars: .748, .674, .600, .637, .566.
+
+### How results are kept (2027-01-02)
+
+Every result file is read into one flat table, one row per number: `experiments/eval/collect.py`, one CSV per
+machine in `experiments/tables/`, explained in `docs/RESULTS-TABLE.md`. Paper tables are to be made from it.
+A results page that runs on a laptop is built from the same table.
+
+### To do, by priority
+
+Tier 1: needed for the claims of the paper.
+
+- Three pretraining seeds for the main table, ours and the baselines.
+- The InfoNCE and DINOv2 rows (Hong-Yu).
+- The linear read-out column for all models.
+- The StarEmbed protocol: our number next to hand-made features with a random forest (0.804).
+- Forecast: score the baselines, with both metrics.
+- The same-star analysis for the baselines (queued on Delta).
+- The read-outs at 100 and 1,000 days (queued on Delta, validation stars first).
+
+Tier 2: makes the paper complete.
+
+- Few labels at 10 %, and on the unseen surveys.
+- Physical values from Gaia on the final model.
+- The table of design choices: the summary loss on the CLS output (job 3899559), the predictor without the
+  phase, the cut gradient, the period layer on and off.
+- The period from the peak on test stars, per survey, also for RoMAE + Period Loss.
+- The pretraining-survey runs B and C.
+- Figures: the overview of the model, and the wide results figure.
+
+Tier 3: only if time allows.
+
+- Cross-survey prediction on six pairs of surveys; classifying a light curve after it is translated to a
+  seen survey.
+- ELAsTiCC. Model size. A Gaussian process as a forecast baseline.
+
+### Open decisions
+
+- How far the paper uses the words "world model".
+- Whether the rule on what the target may contain is a section of its own.
+- Which panels go in the wide figure. This decides which baseline runs are needed.
+- Whether ELAsTiCC and cross-survey prediction stay in the paper.
+- The length of the method section.
+
+
 ## The ICML paper: how to write it (planned 2026-12-14)
 
 ### The recipe is frozen after one last round
@@ -285,6 +375,90 @@ Each run is scored on ATLAS, LINEAR and ELAsTiCC, and inside ZTF. B against A an
 each survey gives; D shows whether the two gains add up. The same number of steps for all four, so a gain
 is from the data and not from longer training. Not planned: runs without ZTF (ZTF is the only survey with
 the colour at the same time, and the deepest).
+
+### The same-star analysis of the unseen surveys (decided by the user on 2026-12-18, proposed by a friend)
+
+Why: a lower score on an unseen survey has two possible causes, the survey (bands, noise, cadence) and the
+stars (another mix of classes, brightness, periods). On the stars that are in both surveys the stars are the
+same, so the gap is from the survey alone. No training: the same checkpoints, scored another way. Every
+baseline gets the same table.
+
+Stars (new split, counted 2026-12-18): nearly every star of the unseen surveys is also in a training survey.
+
+| unseen survey | split | stars | also in ZTF | in ASAS-SN | in CSS | in all three |
+|---|---|---|---|---|---|---|
+| ATLAS | validation | 5,459 | 5,117 | 4,575 | 5,434 | 4,250 |
+| ATLAS | test | 5,498 | 5,174 | 4,589 | 5,470 | 4,285 |
+| LINEAR | validation | 5,751 | 5,449 | 4,549 | 5,726 | 4,287 |
+| LINEAR | test | 5,751 | 5,465 | 4,568 | 5,721 | 4,315 |
+
+The main pair is ZTF against the unseen survey (ZTF is the base of every run A to D). A test-split star was
+never seen in any survey: "new survey, new star", the main number. A train-split star was seen in ZTF but
+not in the unseen survey: "new survey, known star", reported next to it and never mixed with it.
+
+What is reported, per task (class macro F1, period within 10 %), on the same stars:
+
+1. seen: the score from the star's ZTF light curve.
+2. unseen: the score from its light curve in the unseen survey.
+3. reference: the score of a model trained on the unseen survey itself (for ATLAS: `enc_ln4pact_s02_isect_atlas`,
+   the collaborator's ATLAS model). A sparse survey scores lower even for a model trained on it, so the gap
+   from seen to unseen is not all the model's fault.
+4. the drop: seen minus unseen, in points and as a share of seen.
+5. the share of the reference reached: unseen / reference. This is the cost of never having seen the survey.
+
+The drop is paired (the same stars), so its error bar comes from resampling stars, not from two separate bars.
+
+The readout, two ways, both reported: (a) fitted on embeddings of the seen survey and applied to the unseen
+one without refitting (the strict test: do the two surveys land in the same space); (b) fitted on embeddings
+of the unseen survey (the encoder is frozen either way).
+
+Alignment before readout (a), four rows (decided by the user on 2026-12-18). The row without alignment always
+stays in the table:
+
+| row | what it uses from the unseen survey | called |
+|---|---|---|
+| none | nothing | the strict test |
+| centering: each survey's mean embedding is subtracted | embeddings without labels | unsupervised |
+| centering and spread: the spread (covariance) of the unseen survey's embeddings is also matched to the seen one | embeddings without labels | unsupervised |
+| rotation fitted on matched stars (the same star in both surveys) | pairs of stars, no class labels | "with N matched stars", NOT unsupervised |
+
+Rules: the mean, the spread and the rotation are fitted on train or validation stars of the unseen survey,
+the test stars are only scored; every baseline goes through the same rows; centering assumes the same mix of
+stars in both surveys, which holds exactly on the same-star set, so it is done there and not on the full test
+set. Reading: if centering alone closes the drop, a new survey costs one mean vector and the structure is
+intact; if only pairs help, the model is not survey-free and the paper says so. The rotation row is the
+"few-pairs linear alignment" of the parking list. A floor (the score of a readout that knows nothing) is in
+the table, and the share of the reference is computed above it: (unseen - floor) / (reference - floor).
+
+Two more numbers that need no labels:
+- Same star, same embedding: for a star's ZTF embedding, is the nearest embedding among all stars of the
+  unseen survey the same star? Top-1 and top-10 share, next to chance (1 / number of stars). The planned
+  figure or small table.
+- Period agreement: the share of stars whose period read from the two surveys agrees within 10 %.
+
+Limits to state: the stars in both surveys are the bright, well-measured ones, so this says nothing about
+stars only the new survey sees; the full test numbers stay in the paper next to it. The evaluation rule
+(three window lengths) holds here too; a star without a window of a length in one survey is left out of
+that column in both.
+
+### The fine-tuned row (decided by the user on 2026-12-23)
+
+The user wants a fine-tuned version of our model as a row for the downstream tasks: the whole encoder
+is trained on with the labels of the task, starting from the pretrained checkpoint. Until now every row
+of ours kept the encoder frozen.
+
+- Start: the pretrained encoder of the fixed recipe. A class head is added and everything is trained
+  with the class labels.
+- Compare with `bl_sup2` (the same encoder trained with the labels from nothing) and with our frozen
+  row. The question: does pretraining and then fine-tuning beat training with labels from nothing.
+- The two label-free baselines (`bl_mae2`, `bl_romae2`) are fine-tuned the same way.
+- A few-label version (1 %, 10 %, 100 % of the labels).
+- Learning rate and steps are chosen on validation stars; test stars are scored once.
+- The final score comes from the same class card as every other row.
+- Code: the training script trains with labels (`--supervised`) but refuses to start from one of our
+  checkpoints. A new option is needed; old recipes must give the same numbers.
+- **open**: the head used while fine-tuning (`bl_sup2` uses one linear layer on the window's state; if
+  this changes to an MLP, `bl_sup2` is run again with the same head).
 
 ### Order of work after the freeze
 
