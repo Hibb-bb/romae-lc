@@ -1,0 +1,64 @@
+{
+ "ckpt": "experiments/runs/ft_enc2_zac_ls01/mae.pt",
+ "step": 3000,
+ "commit": null,
+ "classes": [
+  "ACEP",
+  "DCEP",
+  "DSCT",
+  "EA",
+  "ELL",
+  "EW/EB",
+  "LPV",
+  "PCEB",
+  "ROT",
+  "RRAB",
+  "RRC",
+  "RRD",
+  "T2CEP"
+ ],
+ "label_share": 0.01,
+ "init_from": "experiments/runs/enc_ln4pact_s02_p2_zac/mae.pt",
+ "latents": "experiments/runs/ft_enc2_zac_ls01/latents.pt",
+ "test_latents": "experiments/runs/ft_enc2_zac_ls01/latents_test.pt",
+ "validation": {
+  "n_stars": 8267,
+  "n_without_window": 0,
+  "logits": {
+   "macro_f1": 0.43937618001859086,
+   "acc": 0.8377887988387565
+  },
+  "probs": {
+   "macro_f1": 0.4448234774560374,
+   "acc": 0.8386355388895609
+  },
+  "logits_bal": {
+   "macro_f1": 0.42026444305262695,
+   "acc": 0.7891617273497037
+  },
+  "probs_bal": {
+   "macro_f1": 0.42676223828985144,
+   "acc": 0.7828716584008709
+  }
+ },
+ "test": {
+  "n_stars": 8260,
+  "n_without_window": 0,
+  "logits": {
+   "macro_f1": 0.43209290300172337,
+   "acc": 0.8368038740920097
+  },
+  "probs": {
+   "macro_f1": 0.4353097379336398,
+   "acc": 0.8346246973365617
+  },
+  "logits_bal": {
+   "macro_f1": 0.42748890133051337,
+   "acc": 0.8031476997578693
+  },
+  "probs_bal": {
+   "macro_f1": 0.41479097758561745,
+   "acc": 0.7960048426150121
+  }
+ }
+}
