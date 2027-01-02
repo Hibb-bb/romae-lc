@@ -399,20 +399,33 @@ def _share(x) -> str:
 
 
 def parse_frozen_share(d, runs, ctx):
-    """The few-label probe table: the class read-out fitted on a share of the training labels."""
+    """The few-label probe table: the class read-out fitted on a share of the training labels, on a frozen encoder.
+    Files written since 2027-01-02 say which encoder, which stars and which surveys; older ones do not, and get a note."""
     run = Path(str(d.get("run") or "")).name
-    notes = ["the split and the survey are not in the file", "seed is the seed of the draw of the labelled stars"]
+    told = "split" in d and "surveys" in d
+    notes = ["seed is the seed of the draw of the labelled stars"]
+    if not told:
+        notes.insert(0, "the split and the survey are not in the file")
+    if d.get("encoder"):
+        enc = f"encoder: {d['encoder']}"
+        if d.get("encoder_init_from"):
+            enc += f", started from {d['encoder_init_from']}"
+        if d.get("encoder_label_share") is not None:
+            enc += f", trained with {_share(d['encoder_label_share'])}"
+        notes.append(enc)
     base = base_row(runs, run, notes)
     info = runs.get(run)
+    surveys = "+".join(d["surveys"]) if told else info.get("train_surveys", "")
     for share, blk in (d.get("shares") or {}).items():
         for key, block in blk.items():
             if not (key.startswith("class/") and isinstance(block, dict)):
                 continue
             for metric, value, std, reps in mean_std_rows(block):
+                split = (d.get("select_split") if metric == "val_best" else d.get("split")) if told else ""
                 yield dict(base, card="frozen_share", task="class", metric=metric, value=value, std=std, n_repeat=reps, readout="mlp",
-                           pool=key.split("/", 1)[1], subset=_share(share) + f", draw {d.get('seed')}", n=blk.get("n_fitted"),
-                           window_days=info.get("window"), stars="all", split_version=split_version(info.get("data")),
-                           survey=info.get("train_surveys", ""), fit_surveys=info.get("train_surveys", ""), fit_kind="own", note="; ".join(notes))
+                           pool=key.split("/", 1)[1], subset=_share(share) + f", draw {d.get('seed')}", n=blk.get("n_fitted"), split=split or "",
+                           window_days=d.get("window_days", info.get("window")), stars="all", split_version=split_version(info.get("data")),
+                           survey=surveys, fit_surveys=surveys, fit_kind="own", note="; ".join(notes))
 
 
 def parse_head_score(d, runs, ctx):

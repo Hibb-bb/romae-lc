@@ -150,6 +150,9 @@ def test_the_sample_files_of_the_other_machine(tmp_path):
     assert skipped == []
     fs = _one(rows, card="frozen_share", metric="macro_f1", pool="mean")
     assert (fs["run"], fs["subset"], fs["n"], fs["n_repeat"], round(fs["value"], 4)) == ("ft_enc2_zac_ls01", "1 % of the labels, draw 0", 659, 3, 0.4934)
+    assert (fs["split"], fs["survey"], fs["window_days"]) == ("test", "ZTF+ASASSN+CSS", 250.0)
+    assert "encoder: finetuned, started from enc_ln4pact_s02_p2_zac, trained with 1 % of the labels" in fs["note"] and "not in the file" not in fs["note"]
+    assert _one(rows, card="frozen_share", metric="val_best", pool="mean")["split"] == "validation"
     hs = _one(rows, card="head_score", metric="macro_f1", pool="logits", split="test")
     assert (hs["method"], hs["steps"], hs["readout"], hs["subset"], round(hs["value"], 4)) == ("Ours, fine-tuned", 3000, "own head", "1 % of the labels", 0.4321)
     fc = _one(rows, card="forecast", metric="within_2", subset="predicted latent [mlp]")
