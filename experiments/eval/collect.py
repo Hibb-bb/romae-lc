@@ -45,7 +45,7 @@ COLUMNS = [
     ("readout", "mlp, linear, peak (period layer, nothing fitted), logistic, centroid, decoder, none"),
     ("pool", "how windows are pooled in the read-out (mean, attn, ...)"),
     ("fit_surveys", "surveys the read-out was fitted on, joined with +"),
-    ("fit_kind", "own (fitted on the scored survey), strict (scored survey not in the fit), joined (it is one of several)"),
+    ("fit_kind", "own (fitted on the scored surveys), joined (they are some of the fit surveys), strict (none of them is in the fit), mixed"),
     ("stars", "all, or common (only stars that are in every compared survey)"),
     ("subset", "part of the stars or points: a class, a group of classes, labels per class, a time bin, a baseline"),
     ("n", "number of stars or points scored"),
@@ -184,7 +184,8 @@ def parse_readout(d, runs, ctx):
     survey = surveys_of(score.get("data")) if score.get("surveys") in (None, "all") else str(score.get("surveys"))
     fit_surveys = "+".join(surveys_of(f.get("data")) if f.get("surveys") in (None, "all") else str(f.get("surveys")) for f in fits)
     fit_set = set(fit_surveys.split("+")) if fit_surveys else set()
-    fit_kind = "own" if fit_set == {survey} else ("strict" if survey not in fit_set else "joined")
+    scored = set(survey.split("+")) if survey else set()  # a scored set can hold several surveys
+    fit_kind = "own" if fit_set == scored else ("joined" if scored <= fit_set else ("strict" if not (scored & fit_set) else "mixed"))
     window = score.get("window")
     if window is None:
         m = re.search(r"_w(\d+)(?:_|$)", stem)

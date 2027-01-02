@@ -65,8 +65,12 @@ def test_readout_card_own_strict_and_window(tmp_path):
     _write(res / "windows" / "own.json", _readout("m", "ATLAS", ["ATLAS"], latents="latents_v2_ATLAS_w1000.pt"))
     _write(res / "linear" / "strict.json", dict(_readout("m", "ATLAS", ["ZTF", "CSS"]), probe=dict(kind="linear")))
     _write(res / "windows" / "new.json", _readout("m", "ZTF", ["ZTF", "CSS"], window=100.0, step=77))
+    both = _readout("m", "ZTF", ["ZTF", "CSS"])
+    both["score"]["data"] = f"{NEW}/ZTFxPC+{NEW}/CSSxPC"  # the scored set holds two surveys, the same two as the fit
+    _write(res / "survey_table" / "both.json", both)
     rows, skipped = _rows(tmp_path)
     assert skipped == []
+    assert _one(rows, file="survey_table/both.json", metric="macro_f1")["fit_kind"] == "own"
     own = _one(rows, file="windows/own.json", metric="macro_f1")
     assert (own["survey"], own["fit_kind"], own["window_days"], own["stars"], own["n"]) == ("ATLAS", "own", 1000.0, "common", 48)
     assert (own["method"], own["steps"], own["seed"], own["split"], own["split_version"]) == ("Ours", 100, 3, "validation", "new")

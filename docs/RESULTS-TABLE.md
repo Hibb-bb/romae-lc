@@ -44,7 +44,7 @@ python -m experiments.eval.collect --merge
 | `readout` | `mlp`, `linear`, `peak` (period layer, nothing fitted), `logistic`, `centroid`, `decoder`, `none` |
 | `pool` | how windows are pooled in the read-out (`mean`, `attn`, `linear`) |
 | `fit_surveys` | surveys the read-out was fitted on |
-| `fit_kind` | `own` (fitted on the scored survey), `strict` (scored survey not in the fit), `joined` (one of several) |
+| `fit_kind` | `own` (fitted on the scored surveys), `joined` (they are some of the fit surveys), `strict` (none of them is in the fit), `mixed` |
 | `stars` | `all`, or `common` (only stars that are in every compared survey) |
 | `subset` | part of the stars or points: a class group, labels per class, a time bin, a forecast baseline, a pair |
 | `n` | number of stars or points scored |
