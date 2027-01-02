@@ -38,6 +38,9 @@ def add_probe_args(p):
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--wd", type=float, default=0.05)
     p.add_argument("--dropout", type=float, default=0.1)
+    p.add_argument("--select", choices=("validation", "last"), default="validation",
+                   help="which epoch of the star probe is scored. validation: the one that was best on the validation stars (uses their labels). "
+                   "last: the last one, after a fixed number of --epochs; no validation label is used (the few-label table)")
 
 
 def parse_args(argv=None):
@@ -171,6 +174,7 @@ def star_probe(task, tabs, Z, labels, hp, dev=None, t0=None, preds=None):
                 o = torch.cat(outs).numpy()
                 return o if task == "class" else o * ysd + ymu
 
+            last = getattr(hp, "select", "validation") == "last"  # a fixed number of epochs, no validation label used
             best, best_state = -np.inf, None
             for ep in range(hp.epochs):
                 perm = rng.permutation(sel["train"])
@@ -185,17 +189,21 @@ def star_probe(task, tabs, Z, labels, hp, dev=None, t0=None, preds=None):
                     nn.utils.clip_grad_norm_(net.parameters(), 1.0)
                     opt.step()
                     sch.step()
+                if last:
+                    continue
                 v = scores(task, predict("validation"), ys["validation"][sel["validation"]], labels)
                 key = v["macro_f1"] if task == "class" else v["r2"]
                 if key > best:
                     best, best_state = key, {k_: t_.detach().clone() for k_, t_ in net.state_dict().items()}
-            net.load_state_dict(best_state)
+            if not last:
+                net.load_state_dict(best_state)
             out_te = predict("test")
             te = scores(task, out_te, ys["test"][sel["test"]], labels)
             if preds is not None:
                 slot = preds.setdefault(f"{task}/{pool}", dict(sel=sel["test"].copy(), y=ys["test"][sel["test"]].copy(), pred=[]))
                 slot["pred"].append(out_te.argmax(1) if task == "class" else out_te[:, 0].copy())
-            te["val_best"] = float(best)
+            if not last:
+                te["val_best"] = float(best)
             per_seed.append(te)
             print(f"[{task}/{pool}] seed {seed}: test {json.dumps({k: round(v, 4) for k, v in te.items()})}  ({time.time() - t0:.0f}s)", flush=True)
         agg = {k: [float(np.mean([p[k] for p in per_seed])), float(np.std([p[k] for p in per_seed]))] for k in per_seed[0]}

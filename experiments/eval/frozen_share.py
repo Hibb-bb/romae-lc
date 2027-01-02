@@ -2,9 +2,11 @@
 with the probe fitted on the same share of the training stars that ``experiments.train --label-share`` uses
 (``experiments.train.label_subset``: a seeded draw per class over the training records, in their order).
 
-The latents are standardised with the statistics of every training window (no label is used for that), and
-the epoch is picked on the whole validation split, as in the fine-tuning runs. Only the stars the probe is
-fitted on change.
+The latents are standardised with the statistics of every training window (no label is used for that). The
+probe runs a fixed number of epochs and its LAST epoch is scored (``--select last``, the default here since
+2027-01-02): no validation label is used, so a "1 % of the labels" row uses 1 % of the labels and nothing
+else. Before that date the epoch was picked on the whole validation split (about 8,000 labelled stars); the
+old behaviour is ``--select validation``. Only the stars the probe is fitted on change.
 
     python -m experiments.eval.frozen_share --run experiments/runs/NAME --shares 0.1 0.01 --seed 0
 """
@@ -35,7 +37,7 @@ def subset_table(t: dict, sel: np.ndarray) -> dict:
 
 
 
-def provenance(run_args: dict, cache_meta: dict) -> dict:
+def provenance(run_args: dict, cache_meta: dict, select: str = "last", epochs=None) -> dict:
     """What the table needs to know and cannot guess: which encoder the probe reads, and which stars are scored."""
     run_args = run_args if isinstance(run_args, dict) else vars(run_args)
     init = run_args.get("init_from")
@@ -46,7 +48,9 @@ def provenance(run_args: dict, cache_meta: dict) -> dict:
         encoder_init_from=Path(init).parent.name if init else None,
         encoder_label_share=run_args.get("label_share"),
         split="test",                                   # macro_f1 and acc are on test stars
-        select_split="validation",                      # val_best: the probe's epoch is picked on the whole validation split
+        select="last epoch" if select == "last" else "best epoch on validation",
+        select_split=None if select == "last" else "validation",  # val_best: the probe's epoch is picked on the whole validation split
+        probe_epochs=epochs,
         surveys=surveys,                                # the joined set: one row per star with the points of all these surveys
         window_days=cache_meta.get("window"), stride=cache_meta.get("stride"),
     )
@@ -59,6 +63,7 @@ def main(argv=None):
     p.add_argument("--seed", type=int, default=0, help="the seed of the draw (the --seed of the fine-tuning runs)")
     p.add_argument("--out", default="experiments/results/frozen_share")
     card_class.add_probe_args(p)
+    p.set_defaults(select="last", epochs=40)  # the few-label rule: 40 passes over the labelled stars, the last one is scored
     args = p.parse_args(argv)
     run = Path(args.run)
     tabs, Z, labels = card_class.probe_inputs(str(run / "latents.pt"), str(run / "latents_test.pt"))
@@ -68,7 +73,7 @@ def main(argv=None):
     records = load_data(data_args_from(ckpt["args"], None), splits=("train",))["train"]
     pos = {id(r): i for i, r in enumerate(records)}
     full = tabs["train"]
-    results = dict(run=str(run), seed=args.seed, **provenance(ckpt["args"], cache_meta), labels=labels,
+    results = dict(run=str(run), seed=args.seed, **provenance(ckpt["args"], cache_meta, args.select, args.epochs), labels=labels,
                    n_train_records=len(records), n_train_table=len(full["fine"]), shares={})
     for share in args.shares:
         kept = np.array(sorted(pos[id(r)] for r in label_subset(records, share, args.seed)))

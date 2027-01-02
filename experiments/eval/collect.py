@@ -414,6 +414,8 @@ def parse_frozen_share(d, runs, ctx):
         if d.get("encoder_label_share") is not None:
             enc += f", trained with {_share(d['encoder_label_share'])}"
         notes.append(enc)
+    # which epoch of the probe is scored: files from before 2027-01-02 picked it on the whole validation split
+    notes.append(f"probe epoch: {d.get('select') or 'best epoch on validation'}")
     base = base_row(runs, run, notes)
     info = runs.get(run)
     surveys = "+".join(d["surveys"]) if told else info.get("train_surveys", "")
