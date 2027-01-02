@@ -42,8 +42,9 @@ Two protocols. Which stars fit the decoder and which are scored:
                      fitted on 1,000 validation stars. ``experiments.eval.test_card`` uses it, as
                      ``--split test --fit-split validation --n-fit 1000 --n-stars 0 --stride 1.0``.
 
-The masks of all three modes draw from torch's random state, and no script seeds it (a new process starts
-from a random seed). So the numbers move a little from run to run. ``--seed`` only fixes which stars are used.
+The masks draw from torch's random state, which is seeded with ``--seed`` at the start of every checkpoint and
+mode (since 2027-01-02; before that nothing seeded it and the numbers moved a little from run to run). So the
+same seed gives the same stars and the same masks, for every model scored on the same device.
 
     python -m experiments.eval.card_forecast --ckpts experiments/runs/R/mae.pt --out experiments/results/jepa_forecast/R.json
 """
@@ -473,6 +474,7 @@ def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000,
     ``window``: a window length in days in place of the checkpoint's (for a run trained on several lengths)."""
     dev = dev or eval_device()
     rng = np.random.default_rng(seed)
+    torch.manual_seed(seed)  # the masks draw from torch's random state: the same seed gives the same masks, for every model
     enc, meta = load_encoder(ckpt, dev)
     model = enc.model
     if not hasattr(model, "context"):
