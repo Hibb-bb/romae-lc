@@ -17,3 +17,8 @@ results/
 experiments/jobs/queue.txt
 .golden/
 examples/out/
+
+# built by experiments.eval.collect --merge; the <machine>.csv files are the ones to commit
+experiments/tables/all.csv
+experiments/tables/all.js
+experiments/tables/*.skipped.txt

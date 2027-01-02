@@ -108,7 +108,9 @@ def survey_name(cache: dict) -> str:
 
 def describe(cache: dict) -> dict:
     m = cache["meta"]
-    return dict(path=cache["path"], surveys=survey_name(cache), data=m.get("data"), ckpt=m.get("ckpt"), splits=list(cache["splits"]))
+    # window, stride and step are labels of the numbers (experiments.eval.collect reads them from the card)
+    return dict(path=cache["path"], surveys=survey_name(cache), data=m.get("data"), ckpt=m.get("ckpt"), splits=list(cache["splits"]),
+                window=m.get("window"), stride=m.get("stride"), step=(m.get("created") or {}).get("encoder_step"))
 
 
 def star_table(cache: dict, split: str) -> dict:
