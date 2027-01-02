@@ -177,8 +177,48 @@ def band_mask(coord, pad, hide, tol=1e-4, share=None):
     return torch.zeros_like(pad).scatter_(1, score.topk(k, dim=1).indices, True), band
 
 
+def past_zero_points(recs, obj, start, cutoff, band, coords, scaling):
+    """The zero point of every token ``[B, N]``: the median of its band over the points of the star's WHOLE light curve
+    that were taken before ``start + cutoff`` (the moment the hidden tail begins), as an offset from the data loader's
+    zero point (in magnitudes for the asinh scaling, else in scaled units). The loader's zero point is the median over
+    the whole light curve, hidden tail and later years included, so it tells the model a little about the future; this
+    one uses the past only. A band without a point before the cutoff keeps the loader's zero point (offset 0).
+    ``coords``: band id -> band coordinate of a token (:func:`band_coordinates` of every band id)."""
+    kind, soft = scaling.get("scale"), float(scaling.get("soft") or 1.0)
+    shift = torch.zeros(band.shape, dtype=torch.float64, device=band.device)
+    for r, (o, t0) in enumerate(zip(obj.tolist(), start.tolist())):
+        rec = recs[int(o)]
+        past = rec.t < t0 + cutoff
+        d = soft * np.sinh(rec.y.astype(np.float64)) if kind == "asinh" else rec.y.astype(np.float64)
+        for bid in np.unique(rec.band[past]):
+            med = float(np.median(d[past & (rec.band == bid)]))
+            shift[r] = torch.where((band[r] - coords[int(bid)]).abs() < 1e-4, torch.full_like(shift[r], med), shift[r])
+    return shift
+
+
+def recentre(values, sig, shift, scaling, spec):
+    """Move the zero point of every token by ``shift`` (:func:`past_zero_points`): in magnitudes for the asinh scaling,
+    then scaled again, with the error bar following the new slope. Returns ``(values, sig)``; ``values`` is changed in
+    its value channel, and in its error channel when the tokens carry one."""
+    kind, soft = scaling.get("scale"), float(scaling.get("soft") or 1.0)
+    v = values[..., 0].double()
+    d = soft * torch.sinh(v) if kind == "asinh" else v  # asinh: the offset in magnitudes; else: the scaled value itself
+    d2 = d - shift
+    if kind == "asinh":
+        err = sig.double() * soft * torch.sqrt(1 + (d / soft) ** 2)  # the error bar in magnitudes
+        v2, sig2 = torch.asinh(d2 / soft), err / (soft * torch.sqrt(1 + (d2 / soft) ** 2))
+    else:
+        v2, sig2 = d2, sig.double()
+    values = values.clone()
+    values[..., 0] = v2.to(values.dtype)
+    if not spec.err_zero:
+        mu, sd = spec.err_stats
+        values[..., 1] = ((torch.log(sig2.clamp(min=1e-12)) - mu) / sd).to(values.dtype)
+    return values, sig2.to(sig.dtype)
+
+
 @torch.no_grad()
-def collect(model, ds, spec, window, recs, mode, dev):
+def collect(model, ds, spec, window, recs, mode, dev, scaling=None):
     """Per hidden scored token: star, window, t (days in window), dt, m, sigma, recon, predicted and target latent;
     per window: visible (t, m, sigma) for the baselines and the context encoder's frequency."""
     mu, sd = spec.err_stats
@@ -189,6 +229,7 @@ def collect(model, ds, spec, window, recs, mode, dev):
     W = dict(t=[], m=[], sig=[], f=[], star=[])
     n_win = 0
     hide = band_coordinates(spec, band_ids(mode.hide_bands)).to(dev) if mode.bands else None
+    coords = None
     for b in loader:
         tok = b["tokens"]
         values, positions, pad = tok.values.to(dev), tok.positions.to(dev), tok.pad_mask.to(dev)
@@ -205,6 +246,12 @@ def collect(model, ds, spec, window, recs, mode, dev):
         else:
             mask, _ = forecast_tail_mask(torch.zeros_like(pad), t_days, pad, window, (mode.tail, mode.tail), 1.0)
             tail = (~pad) & (t_days > window - mode.tail)
+            if scaling is not None:  # the zero point of each band from the star's past only: nothing of the tail or later leaks in
+                if coords is None:
+                    coords = band_coordinates(spec, list(range(len(PC_BANDS)))).to(dev)
+                shift = past_zero_points(recs, b["obj"], b["start"], window - mode.tail, positions[:, 1].float(), coords, scaling)
+                shift = shift.masked_fill(pad, 0.0)
+                values, sig_all = recentre(values, sig_all, shift, scaling, spec)
         if mode.bands:  # only windows that hold enough visible points and a hidden point go through the model
             rows = (((~mask) & (~pad)).sum(1) >= mode.min_context) & tail.any(1)
             if not bool(rows.any()):
@@ -469,7 +516,7 @@ def pick_stars(data, split, fit_split, n_stars, n_fit, rng):
 
 
 def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000, n_stars=600, stride=0.25, seed=0, save_npz=None, dev=None, window=None,
-        unit="model", decoder_1d=False, decoder_err=False):
+        unit="model", decoder_1d=False, decoder_err=False, whole_star_median=False):
     """One checkpoint, one mode. Returns ``(label, scores)``, or None when the checkpoint is not a JEPA.
     ``window``: a window length in days in place of the checkpoint's (for a run trained on several lengths)."""
     dev = dev or eval_device()
@@ -494,12 +541,15 @@ def run(ckpt, mode, data=ZTFXPC, split="validation", fit_split=None, n_fit=1000,
     print(f"{split}: {int((~star_train).sum())} stars scored; decoder on {int(star_train.sum())} stars of {fit_split or split}", flush=True)
     ds = window_dataset(split, recs, cfg, stride)
     t0 = time.time()
-    Hn, W = collect(model, ds, spec, cfg.window, recs, mode, dev)
-    label = run_name(ckpt) + mode.suffix + (f"_w{int(window)}" if window else "")
     nk = norm_kwargs(dargs)
+    tail_mode = not (mode.bands or mode.pgap or mode.gap)
+    Hn, W = collect(model, ds, spec, cfg.window, recs, mode, dev, scaling=nk if tail_mode and not whole_star_median else None)
+    label = run_name(ckpt) + mode.suffix + (f"_w{int(window)}" if window else "")
     res = score(Hn, W, recs, star_train, label, rng, mode, save_npz, unit=unit, soft=nk.get("soft") if nk.get("scale") in ("asinh", "center") else None, decoder_1d=decoder_1d, decoder_err=decoder_err,
                 scale=nk.get("scale", "asinh"))
     res["seconds"] = round(time.time() - t0)
+    if tail_mode:  # which zero point the values had: see recentre_on_visible
+        res["zero_point"] = "whole light curve" if whole_star_median else "the star's points before the hidden tail"
     return label, res
 
 
@@ -525,6 +575,9 @@ def main(argv=None):
                     "the rest of them stays visible (same band hidden and visible: the same-band reference)")
     ap.add_argument("--window", type=float, nargs="+", default=[0.0], help="window lengths in days, one result each (0 = the checkpoint's)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--whole-star-median", action="store_true",
+                    help="tail mode: keep the data loader's zero point (each band's median over the WHOLE light curve, hidden tail included), "
+                    "as before 2027-01-02. Default: each band's median over the star's points BEFORE the hidden tail, so nothing of the tail or later leaks in")
     ap.add_argument("--unit", choices=("model", "mag"), default="model", help="mag: a run with the asinh scaling is scored in magnitudes "
                     "with the real errors, so it compares with a run with the standard scaling (for that scaling nothing changes)")
     ap.add_argument("--decoder-1d", action="store_true", help="for a target one number wide: two more rows with a decoder "
@@ -539,7 +592,8 @@ def main(argv=None):
     results = {}
     for ck in a.ckpts:
         for w in a.window:
-            r = run(ck, mode, a.data, a.split, a.fit_split, a.n_fit, a.n_stars, a.stride, a.seed, a.save_npz, window=w or None, unit=a.unit, decoder_1d=a.decoder_1d, decoder_err=a.decoder_err)
+            r = run(ck, mode, a.data, a.split, a.fit_split, a.n_fit, a.n_stars, a.stride, a.seed, a.save_npz, window=w or None, unit=a.unit, decoder_1d=a.decoder_1d, decoder_err=a.decoder_err,
+                    whole_star_median=a.whole_star_median)
             if r is not None:
                 results[r[0]] = r[1]
     if a.out:
