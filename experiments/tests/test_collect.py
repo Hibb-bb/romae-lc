@@ -138,3 +138,21 @@ def test_merge_keeps_one_copy_and_writes_the_page_data(tmp_path):
     assert text.startswith("window.RESULTS = ")
     data = json.loads(text[len("window.RESULTS = "):].rstrip().rstrip(";"))
     assert [c["name"] for c in data["columns"]] == C.NAMES and len(data["rows"]) == len(rows)
+
+
+def test_the_sample_files_of_the_other_machine(tmp_path):
+    """One real file of each format that was once skipped (experiments/tables/samples): each must give rows."""
+    from pathlib import Path
+    samples = Path(__file__).resolve().parents[1] / "tables" / "samples"
+    _run(tmp_path / "runs", "enc_ln4pact_s02_p2_zac")
+    _run(tmp_path / "runs", "ft_enc2_zac_ls01", jepa=False, supervised=True, init_from="experiments/runs/enc_ln4pact_s02_p2_zac/mae.pt")
+    rows, skipped = C.collect([samples], [tmp_path / "runs"], "quest")
+    assert skipped == []
+    fs = _one(rows, card="frozen_share", metric="macro_f1", pool="mean")
+    assert (fs["run"], fs["subset"], fs["n"], fs["n_repeat"], round(fs["value"], 4)) == ("ft_enc2_zac_ls01", "1 % of the labels, draw 0", 659, 3, 0.4934)
+    hs = _one(rows, card="head_score", metric="macro_f1", pool="logits", split="test")
+    assert (hs["method"], hs["steps"], hs["readout"], hs["subset"], round(hs["value"], 4)) == ("Ours, fine-tuned", 3000, "own head", "1 % of the labels", 0.4321)
+    fc = _one(rows, card="forecast", metric="within_2", subset="predicted latent [mlp]")
+    assert (fc["run"], fc["survey"], fc["n"]) == ("pred_a1", "ZTF", 2536752)
+    fold = _one(rows, card="target_fold", run="enc_ln4pact_s02_p2_zac165", metric="wrong", subset="noise 0.1 mag")
+    assert fold["value"] == 0.0142
